@@ -5,6 +5,7 @@ import { basename, dirname, join } from "path";
 import processModule, { run } from "process";
 import { platform } from "os";
 import { fileURLToPath } from "url";
+import { sanitizeFilename } from "./urls";
 
 /**
  * `fileURLToPath` keeps the URL's leading slash before a Windows drive
@@ -64,23 +65,12 @@ export async function ensureDir(path: string): Promise<void> {
 
 /** A torrent's own folder: `name`, `name (1)`, … — the first that is free. */
 export async function uniqueDir(parent: string, name: string): Promise<string> {
-  const base = sanitizeName(name);
+  const base = sanitizeFilename(name) || "torrent";
   for (let index = 0; index < 500; index += 1) {
     const candidate = join(parent, index === 0 ? base : `${base} (${index})`);
     if (!(await exists(candidate))) return candidate;
   }
   return join(parent, `${base}-${Date.now()}`);
-}
-
-function sanitizeName(name: string): string {
-  const cleaned = name
-    .replace(/[\u0000-\u001f\u007f]/g, "")
-    .replace(/[\\/:*?"<>|]/g, "_")
-    .replace(/\s+/g, " ")
-    .trim()
-    .replace(/^\.+/, "")
-    .replace(/[. ]+$/, "");
-  return cleaned || "torrent";
 }
 
 async function exists(path: string): Promise<boolean> {
@@ -124,16 +114,33 @@ export async function fileSize(path: string): Promise<number> {
 }
 
 
-/** `name`, `name (1)`, `name (2)` … — the first that is not taken in `dir`. */
-export async function uniquePath(dir: string, name: string): Promise<string> {
+/**
+ * The string the file system compares by: APFS and NTFS ignore case, and APFS
+ * also folds Unicode normalization, so a raw compare misses aliases.
+ */
+function pathKey(value: string): string {
+  return platform() === "linux" ? value : value.normalize("NFC").toLowerCase();
+}
+
+/**
+ * `name`, `name (1)`, `name (2)` … — the first no row claims and nothing sits
+ * at. A folder or an empty file counts as taken: writing over either loses it.
+ */
+export async function uniquePath(
+  dir: string,
+  name: string,
+  reserved: ReadonlySet<string> = new Set(),
+): Promise<string> {
+  const claimed = new Set([...reserved].map(pathKey));
+  const free = async (candidate: string) => !claimed.has(pathKey(candidate)) && !(await exists(candidate));
   let candidate = join(dir, name);
-  if ((await fileSize(candidate)) === 0) return candidate;
+  if (await free(candidate)) return candidate;
   const dot = name.lastIndexOf(".");
   const stem = dot > 0 ? name.slice(0, dot) : name;
   const ext = dot > 0 ? name.slice(dot) : "";
   for (let index = 1; index < 500; index += 1) {
     candidate = join(dir, `${stem} (${index})${ext}`);
-    if ((await fileSize(candidate)) === 0) return candidate;
+    if (await free(candidate)) return candidate;
   }
   return join(dir, `${stem}-${Date.now()}${ext}`);
 }
@@ -160,18 +167,21 @@ export async function revealInFolder(path: string): Promise<void> {
   await run("xdg-open", [dirOf(path)]).catch(() => undefined);
 }
 
+/**
+ * The command that opens a downloaded file with its registered app on `os`.
+ * The path is one argument and never parsed: a server-chosen name with `&` in
+ * it must not start a second program, so no shell is involved on any platform.
+ */
+export function openerFor(os: string, path: string): { command: string; args: string[] } {
+  if (os === "windows") return { command: "explorer.exe", args: [path] };
+  if (os === "macos") return { command: "open", args: [path] };
+  return { command: "xdg-open", args: [path] };
+}
+
 /** Opens a downloaded file with the system's default app. */
 export async function openDownloaded(path: string): Promise<void> {
-  const os = platform();
-  if (os === "macos") {
-    await run("open", [path]).catch(() => undefined);
-    return;
-  }
-  if (os === "windows") {
-    await run("cmd", ["/c", "start", "", path]).catch(() => undefined);
-    return;
-  }
-  await run("xdg-open", [path]).catch(() => undefined);
+  const { command, args } = openerFor(platform(), path);
+  await run(command, args).catch(() => undefined);
 }
 
 export async function removeIfPresent(path: string): Promise<void> {

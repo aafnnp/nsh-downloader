@@ -14,8 +14,10 @@ test("a download with a proxy configured reaches a host that only the proxy know
     network: "live",
   });
   await app.wait(4000);
-  await app.type("id:add-input", "http://blocked.test/proxy-target.bin");
-  await app.press("id:add-submit");
+  await app.press("id:tool-add");
+  await app.waitFor("id:dialog-links", { timeout: 5000 });
+  await app.type("id:dialog-links", "http://blocked.test/proxy-target.bin");
+  await app.press("id:dialog-submit");
   await app.waitFor("text:已完成", { timeout: 90000 });
   await app.wait(1200);
 
@@ -38,8 +40,10 @@ test("without a proxy the same host fails, so the test above proves the route", 
     network: "live",
   });
   await app.wait(4000);
-  await app.type("id:add-input", "http://blocked.test/proxy-target.bin");
-  await app.press("id:add-submit");
+  await app.press("id:tool-add");
+  await app.waitFor("id:dialog-links", { timeout: 5000 });
+  await app.type("id:dialog-links", "http://blocked.test/proxy-target.bin");
+  await app.press("id:dialog-submit");
   // Polled by hand: the store persists on a debounce, and a failing curl ends in well under a second.
   let state: { items?: { status: string; error: string | null }[] } = {};
   for (let attempt = 0; attempt < 40; attempt += 1) {

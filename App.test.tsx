@@ -111,6 +111,56 @@ test("a file name from content-disposition names the row", async () => {
   await app.waitUntil(() => app.count("text:已完成") >= 2, { timeout: 10000 });
 });
 
+test("two links pasted together that share a server name keep different files", async () => {
+  const headers = {
+    "content-type": "video/mp4",
+    "content-length": "1024",
+    "content-disposition": 'attachment; filename="video.mp4"',
+  };
+  const app = await open("./App.tsx", {
+    platform: "macos",
+    width: 1400,
+    height: 900,
+    // Nothing starts, so neither file exists yet: the name has to be reserved.
+    storage: { [KEY]: JSON.stringify({ settings: { dir: "/tmp/downloader-nsh-test", autoStart: false }, items: [] }) },
+    network: {
+      "HEAD http://files.test/a": { status: 200, headers },
+      "HEAD http://files.test/b": { status: 200, headers },
+    },
+    modules: fakeFs(new Map()),
+  });
+  // One paste: both probes run together, so both rows may pick a name at once.
+  await addLink(app, "http://files.test/a http://files.test/b");
+  await app.waitFor("text:video (1).mp4", { timeout: 10000 });
+  await app.wait(900);
+  const state = JSON.parse(app.storage()[KEY] ?? "{}") as { items?: { filename: string }[] };
+  expect((state.items ?? []).map((item) => item.filename).sort()).toEqual(["video (1).mp4", "video.mp4"]);
+});
+
+test("a playlist that cannot be probed is refused instead of saved as its text", async () => {
+  const app = await inApp({
+    "HEAD http://files.test/stream.m3u8": { status: 404, headers: {} },
+    "GET http://files.test/stream.m3u8": { status: 404, headers: {} },
+  });
+  await addLink(app, "http://files.test/stream.m3u8");
+  await app.waitUntil(() => app.count("text:失败") >= 2, { timeout: 10000 });
+  await app.wait(900);
+  const state = JSON.parse(app.storage()[KEY] ?? "{}") as { items?: { status: string; error: string | null }[] };
+  expect(state.items?.[0]?.status).toBe("failed");
+  expect(state.items?.[0]?.error ?? "").toContain("播放列表链接需要直连探测");
+  // 重试 keeps the playlist kind: it reads the playlist through the segment
+  // engine instead of saving the text as the video file.
+  await app.press("label:重试 stream.m3u8");
+  const retryError = async () => {
+    const saved = JSON.parse(app.storage()[KEY] ?? "{}") as { items?: { status: string; error: string | null }[] };
+    return saved.items?.[0]?.error ?? "";
+  };
+  for (let tries = 0; tries < 50 && !(await retryError()).includes("读取播放列表失败"); tries += 1) {
+    await app.wait(100);
+  }
+  expect(await retryError()).toContain("读取播放列表失败");
+});
+
 /** The alert a test answers for, without the native dialog a headless engine draws. */
 function alertAnswer(action: string | null) {
   return {
@@ -192,6 +242,34 @@ test("a magnet link says aria2c is what it needs", async () => {
   await addLink(app, "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Demo");
   await app.waitUntil(() => app.texts().some((text) => text.includes("磁力链接需要 aria2c")), { timeout: 8000 });
   expect(app.count("text:Demo")).toBe(0);
+});
+
+test("one clipboard payload with the same magnet twice adds it once", async () => {
+  const magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Demo";
+  const app = await open("./App.tsx", {
+    platform: "macos",
+    width: 1400,
+    height: 900,
+    storage: {
+      [KEY]: JSON.stringify({
+        settings: { dir: "/tmp/downloader-nsh-test", autoStart: false, watchClipboard: false },
+        items: [],
+      }),
+    },
+    // A payload keeps its duplicates; the plain-text path dedupes them first.
+    clipboard: JSON.stringify({ items: [{ url: magnet }, { url: magnet }] }),
+    network: {},
+    modules: {
+      ...fakeFs(new Map()),
+      // The engines are found, so the magnet is accepted rather than refused.
+      process: { run: () => ({ code: 0, stdout: "aria2 version 1.37.0", stderr: "" }) },
+    },
+  });
+  await app.press("id:tool-clipboard");
+  await app.wait(900);
+  const state = JSON.parse(app.storage()[KEY] ?? "{}") as { items?: { filename: string }[] };
+  // Both copies check the list at the same moment; the second must still see the first.
+  expect(state.items?.length).toBe(1);
 });
 
 test("a proxy typed in settings is kept and shown when it parses", async () => {

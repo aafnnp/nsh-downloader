@@ -1,29 +1,114 @@
-import { expect, open, test } from "nsh/test";
+import { platform } from "nsh";
+import { expect, open, test, type App } from "nsh/test";
+import { readFile } from "fs/promises";
+import { join } from "path";
 
 const KEY = "downloader.state.v1";
-const DIR = "/tmp/nshdl-out";
+const WINDOWS = platform.os === "windows";
+// The app must run on the host's own platform: joining the parts uses the
+// host's tools, and this is the test that reaches that step on Windows.
+const HOST = WINDOWS ? "windows" : platform.os === "linux" ? "linux" : "macos";
+const DIR = WINDOWS ? "C:\\nshdl-out" : "/tmp/nshdl-out";
+const FIXTURES = WINDOWS ? "C:\\nshdl-e2e" : "/tmp/nshdl-e2e";
+// The fixture server appends a line per key.bin request here.
+const KEY_LOG = join(FIXTURES, "hls", "enc-ref", "key-hits.log");
 
-for (const [label, path] of [
-  ["master", "hls/master.m3u8"],
-  ["aes128", "hls/enc/index.m3u8"],
-] as const) {
+interface StoredItem {
+  status: string;
+  filename: string;
+  dir: string;
+  received: number;
+  engine: string;
+  error: string | null;
+}
+
+/** How many key requests the fixture has served so far (0 before it wrote any). */
+async function keyHits(): Promise<number> {
+  const text = await readFile(KEY_LOG, "utf8").catch(() => "");
+  return text.split("\n").filter(Boolean).length;
+}
+
+async function openApp(): Promise<App> {
+  const app = await open("../App.tsx", {
+    platform: HOST,
+    width: 1200,
+    height: 800,
+    storage: { [KEY]: JSON.stringify({ settings: { dir: DIR, autoStart: true }, items: [] }) },
+    network: "live",
+  });
+  await app.wait(4000);
+  return app;
+}
+
+/** Submits one link through the add dialog, with a Referer when the test needs one. */
+async function add(app: App, url: string, referer?: string): Promise<void> {
+  await app.press("id:tool-add");
+  await app.waitFor("id:dialog-links", { timeout: 5000 });
+  await app.type("id:dialog-links", url);
+  if (referer) {
+    await app.press("id:dialog-advanced");
+    await app.waitFor("id:dialog-referer", { timeout: 5000 });
+    await app.type("id:dialog-referer", referer);
+  }
+  await app.press("id:dialog-submit");
+}
+
+async function waitDone(app: App): Promise<StoredItem> {
+  await app.waitFor("text:已完成", { timeout: 90000 });
+  await app.wait(1200);
+  const state = JSON.parse(app.storage()[KEY] ?? "{}") as { items?: StoredItem[] };
+  const item = state.items?.[0];
+  console.log("ITEM", JSON.stringify(item));
+  expect(item?.status).toBe("done");
+  return item as StoredItem;
+}
+
+// The AES-128 fixtures are written with openssl, which a Windows runner may not
+// have; the clear playlist still exercises the merge (joinParts) there.
+const CASES: [string, string][] = [["master", "hls/master.m3u8"]];
+if (!WINDOWS) CASES.push(["aes128", "hls/enc/index.m3u8"]);
+
+for (const [label, path] of CASES) {
   test(`an HLS playlist (${label}) becomes one file`, async () => {
-    const app = await open("../App.tsx", {
-      platform: "macos",
-      width: 1200,
-      height: 800,
-      storage: { [KEY]: JSON.stringify({ settings: { dir: DIR, autoStart: true }, items: [] }) },
-      network: "live",
-    });
-    await app.wait(4000);
-    await app.type("id:add-input", `http://127.0.0.1:8123/${path}`);
-    await app.press("id:add-submit");
-    await app.waitFor("text:已完成", { timeout: 90000 });
-    await app.wait(1200);
-    const state = JSON.parse(app.storage()[KEY] ?? "{}") as {
-      items?: { status: string; filename: string; received: number; engine: string; error: string | null }[];
-    };
-    console.log(label, "ITEM", JSON.stringify(state.items?.[0]));
-    expect(state.items?.[0]?.status).toBe("done");
+    const app = await openApp();
+    await add(app, `http://127.0.0.1:8123/${path}`);
+    await waitDone(app);
+  });
+}
+
+if (!WINDOWS) {
+  test("a playlist behind a redirect resolves its segments where it answered", async () => {
+    const app = await openApp();
+    await add(app, "http://127.0.0.1:8123/hls/redirect.m3u8");
+    const item = await waitDone(app);
+    // The short link points at hls/v0/index.m3u8; its `segN.ts` names are
+    // relative to that folder, so resolving them beside the short link fails.
+    const expected = new Uint8Array(3 * 100 * 1024);
+    let offset = 0;
+    for (const index of [0, 1, 2]) {
+      const bytes = await readFile(join(FIXTURES, "hls", "v0", `seg${index}.ts`));
+      expected.set(bytes, offset);
+      offset += bytes.length;
+    }
+    const merged = await readFile(join(item.dir, item.filename));
+    expect(merged.length).toBe(offset);
+    let same = true;
+    for (let index = 0; index < merged.length; index += 1) {
+      if (merged[index] !== expected[index]) {
+        same = false;
+        break;
+      }
+    }
+    expect(same).toBe(true);
+  });
+
+  test("an encrypted stream's key takes the page's Referer and is fetched once", async () => {
+    const app = await openApp();
+    const before = await keyHits();
+    // The fixture answers key.bin with 403 unless the page is the Referer.
+    await add(app, "http://127.0.0.1:8123/hls/enc-ref/ref.m3u8", "https://site.test/watch/1");
+    await waitDone(app);
+    // Three segments, one key: a per-segment fetch would show three.
+    expect((await keyHits()) - before).toBe(1);
   });
 }

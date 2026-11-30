@@ -9,8 +9,6 @@ import {
 } from "./urls";
 
 export interface Probe {
-  /** The URL that answered, after redirects. */
-  url: string;
   filename: string;
   contentType: string;
   /** Total bytes, 0 when the server does not say. */
@@ -112,7 +110,7 @@ export async function probe(rawUrl: string): Promise<Probe> {
   const kind = playlist === "hls" ? "stream" : kindOfType(contentType, filename);
   filename = withExtension(filename, contentType, kind);
 
-  return { url: finalUrl, filename, contentType, total, acceptRanges, playlist, kind };
+  return { filename, contentType, total, acceptRanges, playlist, kind };
 }
 
 export function messageOf(error: unknown): string {

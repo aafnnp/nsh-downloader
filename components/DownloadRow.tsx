@@ -217,6 +217,7 @@ export function DownloadRow(props: DownloadRowProps) {
         <Text class="text-[10px] text-muted-foreground" style={{ numberOfLines: 1, textOverflow: "ellipsis" }}>
           {item().description || (item().torrent ? `磁力 · ${meta().label}` : `${hostOf(item().url)} · ${meta().label}`)}
           {item().phase ? ` · ${item().phase}` : ""}
+          {item().playlist === "dash" ? " · DASH 不含音频" : ""}
         </Text>
       </View>
 

@@ -66,6 +66,24 @@ export function chooseEngine(
   return "js";
 }
 
+/**
+ * Whether a failed transfer should start over once: a server that ignores
+ * Range makes both engines refuse to resume. aria2 exits 8 for that without
+ * saying "range" anywhere, so the status has to be part of the decision.
+ */
+export function shouldRestart(
+  attempt: number,
+  engine: "aria2" | "curl",
+  code: number | null | undefined,
+  reason: string,
+): boolean {
+  if (attempt !== 0) return false;
+  if (engine === "aria2" && code === 8) return true;
+  // curl's own code for a server that refuses byte ranges.
+  if (engine === "curl" && code === 33) return true;
+  return /range|resume|416|33/.test(reason);
+}
+
 function aria2Args(spec: TransferSpec): string[] {
   const connections = Math.max(1, Math.min(16, spec.connections));
   const args = [
@@ -217,10 +235,11 @@ function startProcess(spec: TransferSpec, engine: "aria2" | "curl", hooks: Trans
           return;
         }
         const reason = describeExit(engine, result.code, stderrTail);
-        // A server that ignores Range makes curl refuse to resume: start the file over once.
-        if (attempt === 0 && /range|resume|416|33/.test(reason)) {
+        if (shouldRestart(attempt, engine, result.code, reason)) {
           void (async () => {
+            // aria2's control file would resume the very ranges that failed.
             await removeIfPresent(spec.path);
+            await removeIfPresent(`${spec.path}.aria2`);
             stderrTail = "";
             hooks.progress(0, spec.total);
             launch(1);

@@ -52,6 +52,7 @@ import {
   normalizeProxy,
   normalizeUrl,
   parseSharedPayload,
+  playlistKind,
 } from "./lib/urls";
 import { describeLink } from "./lib/netdisk";
 
@@ -159,6 +160,32 @@ async function writeState(payload: string): Promise<void> {
 function patch(id: string, changes: Partial<Item>, persist = false): void {
   items.update((list) => list.map((item) => (item.id === id ? { ...item, ...changes } : item)));
   if (persist) schedulePersist();
+}
+
+/**
+ * The steps of adding a row that have to see the rows before it: choosing a
+ * name, and checking a magnet or torrent is not already there. Several links
+ * are added at once (their probes run together), so these steps queue up.
+ */
+let addQueue: Promise<unknown> = Promise.resolve();
+
+function serialized<T>(work: () => Promise<T>): Promise<T> {
+  const result = addQueue.then(work, work);
+  addQueue = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  return result;
+}
+
+/** Paths the other rows in the list claim. A queued row's file does not exist yet, so exists() alone is not enough. */
+function claimedPaths(exceptId: string): Set<string> {
+  const claimed = new Set<string>();
+  for (const item of items()) {
+    if (item.id === exceptId || item.status === "canceled" || item.torrent) continue;
+    claimed.add(join(item.dir, item.filename));
+  }
+  return claimed;
 }
 
 /** Writes the queue and settings now, for a quit or restart that will not wait for the debounce. */
@@ -311,6 +338,17 @@ export async function addUrl(rawUrl: string, options: AddOptions = {}): Promise<
     found = await probe(url);
   } catch (error) {
     probeError = messageOf(error);
+    // A playlist fetched as a file is a text document, not the video: say so
+    // instead of "finishing" with a 1 KB .m3u8. The probe has no proxy, so this
+    // is also what a proxy-only network sees.
+    const candidate = playlistKind(url, "");
+    if (candidate) {
+      const message = `播放列表链接需要直连探测（内置探测不走代理）：${probeError}`;
+      // Keep the kind: 重试 then reads the playlist through the segment engine
+      // instead of saving its text as a video file.
+      patch(item.id, { status: "failed", error: message, playlist: candidate }, true);
+      return { ok: false, message };
+    }
     if (!engines.aria2 && !engines.curl) {
       patch(item.id, { status: "failed", error: probeError }, true);
       return { ok: false, message: probeError };
@@ -328,7 +366,6 @@ export async function addUrl(rawUrl: string, options: AddOptions = {}): Promise<
           category,
           total: found.total,
           playlist: found.playlist,
-          url: found.url,
         },
         true,
       );
@@ -340,8 +377,12 @@ export async function addUrl(rawUrl: string, options: AddOptions = {}): Promise<
       notify(`保存目录不可写，改用 ${dir}`, "error");
       patch(item.id, { dir }, true);
     }
-    const filename = await uniquePath(dir, found?.filename || provisional);
-    patch(item.id, { filename: filenameOf(filename), dir: dirOf(filename) }, true);
+    // The user's URL stays: both engines follow redirects themselves, and the
+    // row has to keep matching the link the user pastes again.
+    await serialized(async () => {
+      const path = await uniquePath(dir, found?.filename || provisional, claimedPaths(item.id));
+      patch(item.id, { filename: filenameOf(path), dir: dirOf(path) }, true);
+    });
     setStatus(item.id, current.autoStart ? "queued" : "paused");
     pump();
     if (!found) return { ok: true, message: "已加入队列（探测失败，交给下载引擎）" };
@@ -353,6 +394,36 @@ export async function addUrl(rawUrl: string, options: AddOptions = {}): Promise<
   }
 }
 
+/** Adds a torrent row: the duplicate check, its own folder and the row are one step, in order. */
+function addTorrentRow(
+  base: string,
+  name: string,
+  duplicate: () => Item | undefined,
+  duplicateMessage: string,
+  build: (dir: string) => Item,
+  message: (item: Item) => AddResult,
+): Promise<AddResult> {
+  const autoStart = settings().autoStart;
+  // Serialized: several links of one paste probe together, and two copies of
+  // one torrent must not both pass the check and pick the same folder.
+  return serialized(async (): Promise<AddResult> => {
+    if (duplicate()) return { ok: false, message: duplicateMessage };
+    let dir = "";
+    try {
+      dir = await uniqueDir(await writableDir(base), name);
+    } catch (error) {
+      return { ok: false, message: messageOf(error) };
+    }
+    const item = build(dir);
+    items.update((list) => [item, ...list]);
+    setStatus(item.id, autoStart ? "queued" : "paused");
+    return message(item);
+  }).then((result) => {
+    if (result.ok) pump();
+    return result;
+  });
+}
+
 /** A magnet link: only aria2c speaks BitTorrent, and the torrent gets a folder of its own. */
 async function addMagnet(magnet: string, options: AddOptions): Promise<AddResult> {
   if (!engines.checked) await detectEngines();
@@ -361,52 +432,47 @@ async function addMagnet(magnet: string, options: AddOptions): Promise<AddResult
   }
 
   const info = magnetInfo(magnet);
-  const existing = items().find(
-    (item) => item.torrent && (info.hash ? item.url.includes(info.hash) : item.url === magnet) && item.status !== "canceled",
+  const base = options.dir?.trim() || settings().dir;
+  return addTorrentRow(
+    base,
+    info.name,
+    () =>
+      items().find(
+        (item) =>
+          item.torrent &&
+          (info.hash ? item.url.includes(info.hash) : item.url === magnet) &&
+          item.status !== "canceled",
+      ),
+    "这个磁力链接已经在列表里了",
+    (dir) => ({
+      id: crypto.randomUUID(),
+      url: magnetWithTrackers(magnet),
+      filename: info.name,
+      dir,
+      kind: "torrent",
+      category: "other",
+      status: "preparing",
+      total: 0,
+      received: 0,
+      offset: 0,
+      speed: 0,
+      error: null,
+      phase: "读取种子",
+      engine: "aria2",
+      playlist: null,
+      torrent: true,
+      torrentFile: null,
+      referer: null,
+      headers: options.headers ?? [],
+      description: options.description?.trim() ?? "",
+      priority: options.priority ?? "normal",
+      limitKb: options.limitKb ?? null,
+      createdAt: Date.now(),
+      startedAt: null,
+      finishedAt: null,
+    }),
+    () => ({ ok: true, message: `已加入磁力下载：${info.name}` }),
   );
-  if (existing) return { ok: false, message: "这个磁力链接已经在列表里了" };
-
-  const current = settings();
-  const base = options.dir?.trim() || current.dir;
-  let dir = "";
-  try {
-    const parent = await writableDir(base);
-    dir = await uniqueDir(parent, info.name);
-  } catch (error) {
-    return { ok: false, message: messageOf(error) };
-  }
-
-  const item: Item = {
-    id: crypto.randomUUID(),
-    url: magnetWithTrackers(magnet),
-    filename: info.name,
-    dir,
-    kind: "torrent",
-    category: "other",
-    status: "preparing",
-    total: 0,
-    received: 0,
-    offset: 0,
-    speed: 0,
-    error: null,
-    phase: "读取种子",
-    engine: "aria2",
-    playlist: null,
-    torrent: true,
-    torrentFile: null,
-    referer: null,
-    headers: options.headers ?? [],
-    description: options.description?.trim() ?? "",
-    priority: options.priority ?? "normal",
-    limitKb: options.limitKb ?? null,
-    createdAt: Date.now(),
-    startedAt: null,
-    finishedAt: null,
-  };
-  items.update((list) => [item, ...list]);
-  setStatus(item.id, current.autoStart ? "queued" : "paused");
-  pump();
-  return { ok: true, message: `已加入磁力下载：${info.name}` };
 }
 
 /** A `.torrent` URL: aria2c downloads the metadata and then the files it names. */
@@ -415,51 +481,43 @@ async function addTorrentUrl(url: string, options: AddOptions): Promise<AddResul
   if (!engines.aria2) {
     return { ok: false, message: "种子链接需要 aria2c：brew install aria2 / sudo apt install aria2" };
   }
-  const existing = items().find((item) => item.url === url && item.status !== "canceled");
-  if (existing) return { ok: false, message: "这个种子链接已经在列表里了" };
 
-  const current = settings();
-  const base = options.dir?.trim() || current.dir;
+  const base = options.dir?.trim() || settings().dir;
   const display = filenameFromUrl(url).replace(/\.torrent$/i, "") || "torrent";
-  let dir = "";
-  try {
-    const parent = await writableDir(base);
-    dir = await uniqueDir(parent, display);
-  } catch (error) {
-    return { ok: false, message: messageOf(error) };
-  }
-
-  const item: Item = {
-    id: crypto.randomUUID(),
-    url,
-    filename: display,
-    dir,
-    kind: "torrent",
-    category: "other",
-    status: "preparing",
-    total: 0,
-    received: 0,
-    offset: 0,
-    speed: 0,
-    error: null,
-    phase: "读取种子",
-    engine: "aria2",
-    playlist: null,
-    torrent: true,
-    torrentFile: null,
-    referer: options.referer ?? null,
-    headers: options.headers ?? [],
-    description: options.description?.trim() ?? "",
-    priority: options.priority ?? "normal",
-    limitKb: options.limitKb ?? null,
-    createdAt: Date.now(),
-    startedAt: null,
-    finishedAt: null,
-  };
-  items.update((list) => [item, ...list]);
-  setStatus(item.id, current.autoStart ? "queued" : "paused");
-  pump();
-  return { ok: true, message: `已加入种子下载：${display}` };
+  return addTorrentRow(
+    base,
+    display,
+    () => items().find((item) => item.url === url && item.status !== "canceled"),
+    "这个种子链接已经在列表里了",
+    (dir) => ({
+      id: crypto.randomUUID(),
+      url,
+      filename: display,
+      dir,
+      kind: "torrent",
+      category: "other",
+      status: "preparing",
+      total: 0,
+      received: 0,
+      offset: 0,
+      speed: 0,
+      error: null,
+      phase: "读取种子",
+      engine: "aria2",
+      playlist: null,
+      torrent: true,
+      torrentFile: null,
+      referer: options.referer ?? null,
+      headers: options.headers ?? [],
+      description: options.description?.trim() ?? "",
+      priority: options.priority ?? "normal",
+      limitKb: options.limitKb ?? null,
+      createdAt: Date.now(),
+      startedAt: null,
+      finishedAt: null,
+    }),
+    () => ({ ok: true, message: `已加入种子下载：${display}` }),
+  );
 }
 
 /** A `.torrent` file dropped on the window or opened from the system. */
@@ -468,63 +526,74 @@ export async function addTorrentFile(path: string, options: AddOptions = {}): Pr
   if (!engines.aria2) {
     return { ok: false, message: "种子文件需要 aria2c：brew install aria2 / sudo apt install aria2" };
   }
-  const existing = items().find((item) => item.torrentFile === path && item.status !== "canceled");
-  if (existing) return { ok: false, message: "这个种子文件已经在列表里了" };
 
-  const current = settings();
-  const base = options.dir?.trim() || current.dir;
+  const base = options.dir?.trim() || settings().dir;
   const display = filenameOf(path).replace(/\.torrent$/i, "") || "torrent";
-  let dir = "";
-  try {
-    const parent = await writableDir(base);
-    dir = await uniqueDir(parent, display);
-  } catch (error) {
-    return { ok: false, message: messageOf(error) };
-  }
+  return addTorrentRow(
+    base,
+    display,
+    () => items().find((item) => item.torrentFile === path && item.status !== "canceled"),
+    "这个种子文件已经在列表里了",
+    (dir) => ({
+      id: crypto.randomUUID(),
+      url: pathToFileURL(path).toString(),
+      filename: display,
+      dir,
+      kind: "torrent",
+      category: "other",
+      status: "preparing",
+      total: 0,
+      received: 0,
+      offset: 0,
+      speed: 0,
+      error: null,
+      phase: "读取种子",
+      engine: "aria2",
+      playlist: null,
+      torrent: true,
+      torrentFile: path,
+      referer: null,
+      headers: [],
+      description: options.description?.trim() ?? "",
+      priority: options.priority ?? "normal",
+      limitKb: options.limitKb ?? null,
+      createdAt: Date.now(),
+      startedAt: null,
+      finishedAt: null,
+    }),
+    () => ({ ok: true, message: `已加入种子文件：${display}` }),
+  );
+}
 
-  const item: Item = {
-    id: crypto.randomUUID(),
-    url: pathToFileURL(path).toString(),
-    filename: display,
-    dir,
-    kind: "torrent",
-    category: "other",
-    status: "preparing",
-    total: 0,
-    received: 0,
-    offset: 0,
-    speed: 0,
-    error: null,
-    phase: "读取种子",
-    engine: "aria2",
-    playlist: null,
-    torrent: true,
-    torrentFile: path,
-    referer: null,
-    headers: [],
-    description: options.description?.trim() ?? "",
-    priority: options.priority ?? "normal",
-    limitKb: options.limitKb ?? null,
-    createdAt: Date.now(),
-    startedAt: null,
-    finishedAt: null,
+/** How many links of one paste probe at once; each probe can wait 35 seconds. */
+const ADD_CONCURRENCY = 4;
+
+/** Adds rows together: the probes run a few at a time, so one dead host does not hold up the rest. */
+async function addAll(entries: { url: string; options: AddOptions }[]): Promise<AddResult> {
+  const results: AddResult[] = entries.map(() => ({ ok: false, message: "" }));
+  let next = 0;
+  const worker = async () => {
+    for (;;) {
+      const index = next;
+      if (index >= entries.length) return;
+      next += 1;
+      try {
+        results[index] = await addUrl(entries[index].url, entries[index].options);
+      } catch (error) {
+        results[index] = { ok: false, message: messageOf(error) };
+      }
+    }
   };
-  items.update((list) => [item, ...list]);
-  setStatus(item.id, current.autoStart ? "queued" : "paused");
-  pump();
-  return { ok: true, message: `已加入种子文件：${display}` };
+  await Promise.all(Array.from({ length: Math.min(ADD_CONCURRENCY, entries.length) }, () => worker()));
+  const added = results.filter((result) => result.ok).length;
+  if (added === 0) return { ok: false, message: results[results.length - 1]?.message || "没有可下载的链接" };
+  const failed = results.length - added;
+  const label = added === 1 ? "已加入 1 个下载" : `已加入 ${added} 个下载`;
+  return { ok: true, message: failed > 0 ? `${label}（${failed} 个未加入）` : label, count: added };
 }
 
 export async function addMany(urls: string[], options: AddOptions = {}): Promise<AddResult> {
-  let added = 0;
-  let lastMessage = "";
-  for (const url of urls) {
-    const result = await addUrl(url, options);
-    if (result.ok) added += 1;
-    lastMessage = result.message;
-  }
-  if (added === 0) return { ok: false, message: lastMessage || "没有可下载的链接" };
-  return { ok: true, message: added === 1 ? "已加入 1 个下载" : `已加入 ${added} 个下载`, count: added };
+  return addAll(urls.map((url) => ({ url, options })));
 }
 
 function specOf(item: Item) {
@@ -608,17 +677,11 @@ function launch(item: Item): void {
   };
 
   // A torrent's folder may not exist yet (its name is reserved, not created), and aria2 runs in it.
+  const partsDir = item.playlist ? join(item.dir, `.${item.filename}.parts`) : "";
   const begin = async (): Promise<Transfer> => {
     if (item.torrent) await ensureDir(item.dir);
     return item.playlist
-      ? startPlaylist(
-          {
-            ...spec,
-            playlist: item.playlist,
-            partsDir: join(item.dir, `.${item.filename}.parts`),
-          },
-          hooks,
-        )
+      ? startPlaylist({ ...spec, playlist: item.playlist, partsDir }, hooks)
       : startTransfer(spec, engine, hooks);
   };
 
@@ -628,6 +691,9 @@ function launch(item: Item): void {
   void transfer.done.then(async (outcome) => {
     transfers.delete(item.id);
     speeds.delete(item.id);
+    // Retrying a playlist downloads every segment again, so the parts are never
+    // resumed from: a failed or stopped one leaves nothing behind.
+    if (!outcome.ok && partsDir) await removePartsDir(partsDir);
     if (outcome.ok) {
       const size = item.torrent ? await pathSize(item.dir) : await fileSize(spec.path);
       patch(
@@ -643,7 +709,7 @@ function launch(item: Item): void {
         },
         true,
       );
-      if (item.playlist) await removePartsDir(join(item.dir, `.${item.filename}.parts`));
+      if (partsDir) await removePartsDir(partsDir);
       if (settings().notifyOnComplete) notify(`完成：${item.filename}`, "success");
     } else if (outcome.canceled) {
       patch(item.id, { status: "paused", speed: 0 }, true);
@@ -693,7 +759,7 @@ export function retry(id: string): void {
   const item = itemById(id);
   if (!item) return;
   if (item.status === "running" || item.status === "queued" || item.status === "preparing") return;
-  patch(id, { received: 0, speed: 0, error: null }, true);
+  patch(id, { received: 0, speed: 0, error: null, phase: null }, true);
   setStatus(id, "queued");
   pump();
 }
@@ -833,20 +899,26 @@ export async function importClipboard(): Promise<AddResult> {
   }
   const resources = parseSharedPayload(text);
   if (resources.length === 0) return { ok: false, message: "剪贴板里没有链接" };
-  let added = 0;
-  for (const resource of resources) {
-    const result = await addUrl(resource.url, { referer: resource.referer ?? null });
-    if (result.ok) added += 1;
-  }
-  if (added === 0) return { ok: false, message: "剪贴板里的链接都已在列表中" };
-  return { ok: true, message: `从剪贴板加入 ${added} 个下载`, count: added };
+  const result = await addAll(
+    resources.map((resource) => ({ url: resource.url, options: { referer: resource.referer ?? null } })),
+  );
+  if (!result.ok) return { ok: false, message: "剪贴板里的链接都已在列表中" };
+  return { ok: true, message: `从剪贴板加入 ${result.count} 个下载`, count: result.count };
 }
 
 export async function addFromText(text: string, options: AddOptions = {}): Promise<AddResult> {
   const resources = parseSharedPayload(text);
-  const urls = resources.length > 0 ? resources.map((entry) => entry.url) : extractUrls(text);
-  if (urls.length === 0) return { ok: false, message: "没有识别到链接" };
-  return addMany(urls, options);
+  const entries =
+    resources.length > 0
+      ? resources.map((resource) => ({
+          url: resource.url,
+          // The extension sends the page as Referer; dropping it here made the
+          // same link that works from the clipboard answer 403 when pasted.
+          options: { ...options, referer: resource.referer ?? options.referer },
+        }))
+      : extractUrls(text).map((url) => ({ url, options }));
+  if (entries.length === 0) return { ok: false, message: "没有识别到链接" };
+  return addAll(entries);
 }
 
 /** A dropped file is read for links only while it is plausibly text. */
@@ -1069,5 +1141,5 @@ export function engineHint(): string {
       : "aria2c 已就绪：多线程、磁力与种子";
   }
   if (scanned.curl) return "curl 已就绪，支持断点续传";
-  return "只有内置引擎：文件上限 8 MB，磁力与种子需安装 aria2c";
+  return "只有内置引擎：文件上限 7 MB，磁力与种子需安装 aria2c";
 }

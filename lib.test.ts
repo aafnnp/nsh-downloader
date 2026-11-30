@@ -1,7 +1,8 @@
 import { platform } from "nsh";
 import { expect, test } from "nsh/test";
-import { aria2Triple, powerShellScript, shellCommand, windowsShellCommand } from "./lib/aria2";
-import { filePathFromUrl } from "./lib/paths";
+import { aria2Triple, powerShellCommand, powerShellScript, shellCommand, windowsShellCommand } from "./lib/aria2";
+import { filePathFromUrl, openerFor } from "./lib/paths";
+import { joinPartsScript, parseDash, parseHls, pickVariant } from "./lib/playlist";
 import {
   extractUrls,
   magnetInfo,
@@ -10,7 +11,7 @@ import {
   normalizeProxy,
   normalizeUrl,
 } from "./lib/urls";
-import { Aria2Progress, parseAria2Summary } from "./lib/transfer";
+import { Aria2Progress, parseAria2Summary, shouldRestart } from "./lib/transfer";
 import { SpeedMeter } from "./lib/speed";
 import { parseGnomeProxy, parseKdeProxy, parseScutilProxy, parseWindowsProxy } from "./lib/systemProxy";
 import { formatSpeed } from "./lib/format";
@@ -270,4 +271,150 @@ test("KDE's kioslaverc is read only in manual proxy mode", () => {
     "socks5://127.0.0.1:1080",
   );
   expect(parseKdeProxy("[Proxy Settings]\nProxyType=0\nhttpProxy=http://127.0.0.1:7890\n")).toBe("");
+});
+
+test("a master playlist keeps its highest-bandwidth variant", () => {
+  const master = [
+    "#EXTM3U",
+    "#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360",
+    "low/index.m3u8",
+    "#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720",
+    "high/index.m3u8",
+    "",
+  ].join("\n");
+  expect(pickVariant("https://cdn.test/hls/master.m3u8", master)).toBe("https://cdn.test/hls/high/index.m3u8");
+});
+
+test("an AES-128 media playlist keeps its key, IV and media sequence", () => {
+  const media = [
+    "#EXTM3U",
+    "#EXT-X-VERSION:3",
+    "#EXT-X-TARGETDURATION:4",
+    "#EXT-X-MEDIA-SEQUENCE:7",
+    '#EXT-X-KEY:METHOD=AES-128,URI="keys/key.bin",IV=0x000102030405060708090a0b0c0d0e0f',
+    "#EXTINF:4.0,",
+    "seg7.ts",
+    "#EXTINF:4.0,",
+    "seg8.ts",
+    "#EXT-X-ENDLIST",
+    "",
+  ].join("\n");
+  const plan = parseHls("https://cdn.test/hls/enc/index.m3u8", media);
+  expect(plan.segments).toEqual([
+    {
+      url: "https://cdn.test/hls/enc/seg7.ts",
+      key: {
+        method: "AES-128",
+        uri: "https://cdn.test/hls/enc/keys/key.bin",
+        iv: new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]),
+      },
+      sequence: 7,
+    },
+    {
+      url: "https://cdn.test/hls/enc/seg8.ts",
+      key: {
+        method: "AES-128",
+        uri: "https://cdn.test/hls/enc/keys/key.bin",
+        iv: new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]),
+      },
+      sequence: 8,
+    },
+  ]);
+});
+
+test("a DASH timeline yields every segment of its highest video representation", () => {
+  const mpd = [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT12S">',
+    "  <Period>",
+    '    <AdaptationSet mimeType="video/mp4" segmentAlignment="true">',
+    '      <SegmentTemplate timescale="90000" startNumber="1"',
+    '        initialization="v/$RepresentationID$/init-$RepresentationID$.mp4"',
+    '        media="v/$RepresentationID$/seg-$Number$.m4s">',
+    "        <SegmentTimeline>",
+    '          <S t="0" d="180000" r="2"/>',
+    '          <S d="90000"/>',
+    "        </SegmentTimeline>",
+    "      </SegmentTemplate>",
+    '      <Representation id="v0" bandwidth="500000" width="640" height="360"/>',
+    '      <Representation id="v1" bandwidth="2400000" width="1280" height="720"/>',
+    "    </AdaptationSet>",
+    '    <AdaptationSet mimeType="audio/mp4">',
+    '      <SegmentTemplate timescale="48000" startNumber="1"',
+    '        initialization="a/$RepresentationID$/init.mp4"',
+    '        media="a/$RepresentationID$/seg-$Number$.m4s">',
+    '        <SegmentTimeline><S t="0" d="192000" r="2"/></SegmentTimeline>',
+    "      </SegmentTemplate>",
+    '      <Representation id="a0" bandwidth="128000"/>',
+    "    </AdaptationSet>",
+    "  </Period>",
+    "</MPD>",
+  ].join("\n");
+  const plan = parseDash("https://cdn.test/mpd/manifest.mpd", mpd);
+  expect(plan.initSegment).toBe("https://cdn.test/mpd/v/v1/init-v1.mp4");
+  expect(plan.segments.map((segment) => segment.url)).toEqual([
+    "https://cdn.test/mpd/v/v1/seg-1.m4s",
+    "https://cdn.test/mpd/v/v1/seg-2.m4s",
+    "https://cdn.test/mpd/v/v1/seg-3.m4s",
+    "https://cdn.test/mpd/v/v1/seg-4.m4s",
+  ]);
+});
+
+test("a DASH timeline that repeats to the end refuses instead of keeping one segment", () => {
+  const mpd = [
+    "<MPD><Period><AdaptationSet>",
+    '<SegmentTemplate media="s-$Number$.m4s">',
+    '<SegmentTimeline><S t="0" d="4" r="-1"/></SegmentTimeline>',
+    "</SegmentTemplate>",
+    '<Representation id="v" bandwidth="1"/>',
+    "</AdaptationSet></Period></MPD>",
+  ].join("");
+  expect(() => parseDash("https://cdn.test/x.mpd", mpd)).toThrow('r="-1"');
+});
+
+test("a DASH period duration is read as ISO-8601, not as its digits", () => {
+  // PT1H2M3S is 3723 s; stripping to "123" kept ~3% of the segments.
+  const mpd = [
+    '<MPD><Period duration="PT1H2M3S"><AdaptationSet>',
+    '<SegmentTemplate timescale="1" startNumber="1" media="s-$Number$.m4s" duration="6"/>',
+    '<Representation id="v" bandwidth="1"/>',
+    "</AdaptationSet></Period></MPD>",
+  ].join("");
+  const plan = parseDash("https://cdn.test/x.mpd", mpd);
+  expect(plan.segments.length).toBe(621);
+  expect(plan.segments.at(-1)?.url).toBe("https://cdn.test/s-621.m4s");
+  // A manifest that writes plain seconds still counts them as seconds.
+  const bare = mpd.replace("PT1H2M3S", "93");
+  expect(parseDash("https://cdn.test/x.mpd", bare).segments.length).toBe(16);
+});
+
+test("Windows joins HLS parts without cmd reading the path again", () => {
+  const partsDir = "C:\\Users\\A & B\\out\\.v.mp4.parts";
+  const outPath = "C:\\Users\\A & B\\out\\x&calc&x.pdf";
+  const script = joinPartsScript(partsDir, outPath);
+  expect(script.includes(`-LiteralPath '${partsDir}'`)).toBe(true);
+  expect(script.includes(`'${outPath}'`)).toBe(true);
+  expect(script.includes("cmd")).toBe(false);
+  const command = powerShellCommand(script);
+  expect(command.command).toBe("powershell.exe");
+  expect(command.args.slice(0, 3)).toEqual(["-NoProfile", "-NonInteractive", "-EncodedCommand"]);
+});
+
+test("a failed transfer restarts once when the server keeps refusing ranges", () => {
+  // aria2 says 8 ("服务器不支持断点续传") and never mentions "range" in the text.
+  expect(shouldRestart(0, "aria2", 8, "服务器不支持断点续传")).toBe(true);
+  expect(shouldRestart(0, "aria2", 6, "HTTP 416")).toBe(true);
+  expect(shouldRestart(0, "curl", 33, "服务器返回错误")).toBe(true);
+  // Only once: a second failure is reported, not retried forever.
+  expect(shouldRestart(1, "aria2", 8, "服务器不支持断点续传")).toBe(false);
+  expect(shouldRestart(0, "aria2", 3, "资源不存在（404）")).toBe(false);
+  expect(shouldRestart(0, "curl", 22, "HTTP 404")).toBe(false);
+});
+
+test("a Windows download opens with explorer, the path kept as one argument", () => {
+  // The server names the file: `&` would start a second command through a shell.
+  const path = 'C:\\Users\\A & B\\x&calc&x.pdf';
+  expect(openerFor("windows", path)).toEqual({ command: "explorer.exe", args: [path] });
+  expect(openerFor("macos", "/Users/a/x & y.pdf")).toEqual({ command: "open", args: ["/Users/a/x & y.pdf"] });
+  expect(openerFor("linux", "/home/a/x.pdf")).toEqual({ command: "xdg-open", args: ["/home/a/x.pdf"] });
 });

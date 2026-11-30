@@ -134,6 +134,13 @@ jobs:
           irm https://nsh.dev/install.ps1 | iex
           "$env:LOCALAPPDATA\nsh\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
+      # The Ubuntu job's nsh test never runs a Windows-only branch. Running the
+      # same suite here keeps those units honest on the platform they ship to.
+      - name: Headless tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: nsh test
+
       - name: Resolve version
         id: version
         shell: bash
@@ -188,6 +195,38 @@ jobs:
           exe=$(find dist -name 'aria2c.exe' -print -quit)
           test -n "$exe"
           "$exe" --version
+
+      # The only test that reaches joinParts, whose Windows branch nothing else
+      # runs: real segments merged by a real Windows host.
+      - name: HLS end-to-end (Windows)
+        if: matrix.target == 'windows' && matrix.arch == 'x86_64'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $fixtures = 'C:\nshdl-e2e'
+          $out = 'C:\nshdl-out'
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          $server = Start-Process -FilePath 'python' `
+            -ArgumentList @("$env:GITHUB_WORKSPACE\tools\e2e_server.py", '--port', '8123', '--dir', $fixtures) `
+            -WorkingDirectory $env:GITHUB_WORKSPACE -PassThru -NoNewWindow
+          try {
+            $ready = $false
+            for ($i = 0; $i -lt 40 -and -not $ready; $i++) {
+              try {
+                $null = Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:8123/small.bin'
+                $ready = $true
+              } catch {
+                Start-Sleep -Milliseconds 250
+              }
+            }
+            if (-not $ready) { throw 'the fixture server did not start' }
+            Copy-Item nsh.json nsh.json.e2e.bak
+            python "$env:GITHUB_WORKSPACE\tools\e2e_capabilities.py" nsh.json $out $fixtures
+            nsh test .e2e/hls.test.tsx --target windows
+          } finally {
+            Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
+            if (Test-Path nsh.json.e2e.bak) { Move-Item -Force nsh.json.e2e.bak nsh.json }
+          }
 
       # The sidecar's libraries are bundled with `$ORIGIN` rpaths, so running it
       # here is the same check a user's first download makes.

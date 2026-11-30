@@ -119,6 +119,14 @@ export function powerShellScript(path: string, args: string[]): string {
   ].join("\n");
 }
 
+/** A PowerShell script as `-EncodedCommand` arguments: nothing between here and PowerShell re-parses it. */
+export function powerShellCommand(script: string): { command: string; args: string[] } {
+  return {
+    command: "powershell.exe",
+    args: ["-NoProfile", "-NonInteractive", "-EncodedCommand", encodePowerShell(script)],
+  };
+}
+
 /** PowerShell reads `-EncodedCommand` as base64 of the script's UTF-16 code units. */
 function encodePowerShell(script: string): string {
   let binary = "";

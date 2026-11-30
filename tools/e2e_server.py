@@ -14,9 +14,37 @@ import pathlib
 import secrets
 import socketserver
 import subprocess
+import sys
 
-SEGMENT = b""
 SEGMENTS = 3
+
+# The AES-128 stream whose key only answers to this page: it proves the key
+# request carries the download's Referer. Hits are counted to prove the key is
+# fetched once per download, not once per segment.
+REFERER = "https://site.test/watch/1"
+KEY_LOG = "hls/enc-ref/key-hits.log"
+
+
+class Handler(http.server.SimpleHTTPRequestHandler):
+    def do_GET(self) -> None:  # noqa: N802 (an http.server hook)
+        if self.path == "/hls/redirect.m3u8":
+            # A playlist that lives elsewhere: its segments are relative to the
+            # address that answered, not to this short link.
+            self.send_response(302)
+            self.send_header("Location", "/hls/v0/index.m3u8")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if self.path.startswith("/hls/enc-ref/"):
+            name = self.path.rsplit("/", 1)[-1]
+            if name == "key.bin":
+                # One line per request, so a test can count them without network.
+                with open(pathlib.Path(self.directory) / KEY_LOG, "a", encoding="utf-8") as log:
+                    log.write("key\n")
+                if self.headers.get("Referer") != REFERER:
+                    self.send_error(403)
+                    return
+        super().do_GET()
 
 
 def encrypted(data: bytes, key: bytes, iv: bytes) -> bytes:
@@ -30,7 +58,7 @@ def encrypted(data: bytes, key: bytes, iv: bytes) -> bytes:
 
 def build(root: pathlib.Path) -> None:
     """Writes the files once: two plain files, a clear HLS stream, an AES-128 one."""
-    if (root / "big.bin").exists():
+    if (root / "big.bin").exists() and (root / "hls" / "enc-ref" / "ref.m3u8").exists():
         return
     root.mkdir(parents=True, exist_ok=True)
     (root / "small.bin").write_bytes(secrets.token_bytes(1024 * 1024))
@@ -53,21 +81,29 @@ def build(root: pathlib.Path) -> None:
 
     key = secrets.token_bytes(16)
     iv = bytes(range(16))
-    protected = root / "hls" / "enc"
-    protected.mkdir(parents=True, exist_ok=True)
-    (protected / "key.bin").write_bytes(key)
-    lines = [
-        "#EXTM3U",
-        "#EXT-X-VERSION:3",
-        "#EXT-X-TARGETDURATION:4",
-        "#EXT-X-MEDIA-SEQUENCE:0",
-        '#EXT-X-KEY:METHOD=AES-128,URI="key.bin",IV=0x' + iv.hex(),
-    ]
-    for index, data in enumerate(segments):
-        (protected / f"seg{index}.ts").write_bytes(encrypted(data, key, iv))
-        lines += ["#EXTINF:4.0,", f"seg{index}.ts"]
-    lines.append("#EXT-X-ENDLIST")
-    (protected / "index.m3u8").write_text("\n".join(lines) + "\n")
+    write_encrypted(root / "hls" / "enc", segments, key, iv)
+
+
+def write_encrypted(target: pathlib.Path, segments: list[bytes], key: bytes, iv: bytes, name: str = "index.m3u8") -> None:
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+        (target / "key.bin").write_bytes(key)
+        lines = [
+            "#EXTM3U",
+            "#EXT-X-VERSION:3",
+            "#EXT-X-TARGETDURATION:4",
+            "#EXT-X-MEDIA-SEQUENCE:0",
+            '#EXT-X-KEY:METHOD=AES-128,URI="key.bin",IV=0x' + iv.hex(),
+        ]
+        for index, data in enumerate(segments):
+            (target / f"seg{index}.ts").write_bytes(encrypted(data, key, iv))
+            lines += ["#EXTINF:4.0,", f"seg{index}.ts"]
+        lines.append("#EXT-X-ENDLIST")
+        (target / name).write_text("\n".join(lines) + "\n")
+    except OSError as error:
+        # A host without openssl still serves the clear stream and the rest;
+        # the AES test is the only one that needs this fixture.
+        print(f"skip the AES-128 fixture: {error}", file=sys.stderr)
 
 
 def main() -> None:
@@ -77,7 +113,9 @@ def main() -> None:
     args = parser.parse_args()
     root = pathlib.Path(args.dir)
     build(root)
-    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(root))
+    write_encrypted(root / "hls" / "enc-ref", [secrets.token_bytes(100 * 1024) for _ in range(SEGMENTS)],
+                    secrets.token_bytes(16), bytes(range(16)), name="ref.m3u8")
+    handler = functools.partial(Handler, directory=str(root))
     socketserver.TCPServer.allow_reuse_address = True
     with socketserver.TCPServer(("127.0.0.1", args.port), handler) as server:
         print(f"serving {root} at http://127.0.0.1:{args.port}/", flush=True)

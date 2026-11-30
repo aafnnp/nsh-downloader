@@ -16,8 +16,10 @@ test("a magnet link downloads the torrent into its own folder", async () => {
     network: "live",
   });
   await app.wait(4000);
-  await app.type("id:add-input", MAGNET);
-  await app.press("id:add-submit");
+  await app.press("id:tool-add");
+  await app.waitFor("id:dialog-links", { timeout: 5000 });
+  await app.type("id:dialog-links", MAGNET);
+  await app.press("id:dialog-submit");
 
   let state: { items?: { status: string; kind: string; torrent: boolean; engine: string; received: number; total: number; dir: string }[] } = {};
   for (let attempt = 0; attempt < 120; attempt += 1) {

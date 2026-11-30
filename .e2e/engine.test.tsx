@@ -20,8 +20,10 @@ for (const [label, path] of [
       network: "live",
     });
     await app.wait(5000);
-    await app.type("id:add-input", `http://127.0.0.1:8123/${path}`);
-    await app.press("id:add-submit");
+    await app.press("id:tool-add");
+  await app.waitFor("id:dialog-links", { timeout: 5000 });
+  await app.type("id:dialog-links", `http://127.0.0.1:8123/${path}`);
+    await app.press("id:dialog-submit");
     await app.waitFor("text:已完成", { timeout: 90000 });
     const meta = largestText(app, "127.0.0.1:8123");
     console.log(label, "META", meta);

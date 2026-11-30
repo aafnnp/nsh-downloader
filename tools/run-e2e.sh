@@ -45,6 +45,7 @@ TARGET_ARGS=()
 if [ -n "$TARGET" ]; then TARGET_ARGS=(--target "$TARGET"); fi
 
 nsh test .e2e/engine.test.tsx "${TARGET_ARGS[@]}" "$@"
+nsh test .e2e/paths.test.tsx "${TARGET_ARGS[@]}" "$@"
 nsh test .e2e/hls.test.tsx "${TARGET_ARGS[@]}" "$@"
 nsh test .e2e/proxy.test.tsx "${TARGET_ARGS[@]}" "$@"
 if command -v aria2c > /dev/null 2>&1; then

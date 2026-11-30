@@ -2,6 +2,7 @@ import { mkdir, stat, writeFile } from "fs/promises";
 import { join } from "path";
 import { platform } from "os";
 import { run } from "process";
+import { powerShellCommand } from "./aria2";
 import { removeIfPresent } from "./paths";
 import { messageOf } from "./probe";
 import { requestHeaders, type Outcome, type Transfer, type TransferHooks, type TransferSpec } from "./transfer";
@@ -29,7 +30,7 @@ function textAttribute(line: string, name: string): string | null {
   return match ? match[1].replace(/^"|"$/g, "") : null;
 }
 
-interface HlsKey {
+export interface HlsKey {
   method: string;
   uri: string;
   iv: Uint8Array | null;
@@ -44,7 +45,7 @@ function parseIv(value: string | null): Uint8Array | null {
 }
 
 /** The media playlist a master playlist points at: its highest-bandwidth variant. */
-function pickVariant(playlistUrl: string, text: string): string | null {
+export function pickVariant(playlistUrl: string, text: string): string | null {
   const lines = text.split(/\r?\n/);
   let best: { bandwidth: number; url: string } | null = null;
   for (let index = 0; index < lines.length; index += 1) {
@@ -61,18 +62,18 @@ function pickVariant(playlistUrl: string, text: string): string | null {
   return best ? best.url : null;
 }
 
-interface Segment {
+export interface Segment {
   url: string;
   key: HlsKey | null;
   sequence: number;
 }
 
-interface Plan {
+export interface Plan {
   initSegment: string | null;
   segments: Segment[];
 }
 
-function parseHls(playlistUrl: string, text: string): Plan {
+export function parseHls(playlistUrl: string, text: string): Plan {
   const plan: Plan = { initSegment: null, segments: [] };
   let key: HlsKey | null = null;
   let sequence = 0;
@@ -112,12 +113,64 @@ function fillTemplate(template: string, values: Record<string, string>): string 
   });
 }
 
+interface DashRepresentation {
+  attributes: string;
+  body: string;
+  /** The block around it: a `SegmentTemplate` may live on the `AdaptationSet`. */
+  context: string;
+  bandwidth: number;
+}
+
+/** Every `<Representation>`, self-closing or not, with the block it sits in. */
+function dashRepresentations(xml: string): DashRepresentation[] {
+  const found: DashRepresentation[] = [];
+  const collect = (block: string, context: string) => {
+    const pattern = /<Representation\b([^>]*?)(\/>|>([\s\S]*?)<\/Representation>)/gi;
+    for (let match = pattern.exec(block); match; match = pattern.exec(block)) {
+      found.push({
+        attributes: match[1],
+        body: match[3] ?? "",
+        context,
+        bandwidth: Number(/bandwidth="([^"]*)"/i.exec(match[1])?.[1] ?? 0),
+      });
+    }
+  };
+  const sets = /<AdaptationSet\b([^>]*)>([\s\S]*?)<\/AdaptationSet>/gi;
+  for (let set = sets.exec(xml); set; set = sets.exec(xml)) collect(set[2], set[2]);
+  if (found.length === 0) collect(xml, xml);
+  return found;
+}
+
+/**
+ * The representation a DASH download keeps: the highest bandwidth. The first
+ * one is usually the lowest quality, and a separate audio track carries less
+ * bandwidth than any video track.
+ */
+function pickRepresentation(xml: string): DashRepresentation {
+  const found = dashRepresentations(xml);
+  let best = found[0];
+  if (!best) return { attributes: "", body: xml, context: xml, bandwidth: 0 };
+  for (const candidate of found) if (candidate.bandwidth > best.bandwidth) best = candidate;
+  return best;
+}
+
+/** An ISO-8601 duration (`PT1H2M3S`) in seconds; 0 when it is not one. */
+function isoDurationSeconds(value: string): number {
+  const text = value.trim();
+  // Some manifests write plain seconds, which the old digit strip read the same way.
+  if (/^\d+(?:\.\d+)?$/.test(text)) return Number(text);
+  const match = /^P(?:(\d+(?:\.\d+)?)D)?(?:T(?:(\d+(?:\.\d+)?)H)?(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)S)?)?$/i.exec(text);
+  if (!match) return 0;
+  const [days, hours, minutes, seconds] = match.slice(1).map((part) => Number(part ?? 0));
+  return days * 86400 + hours * 3600 + minutes * 60 + seconds;
+}
+
 /** A best-effort MPD reader: `SegmentList`, or `SegmentTemplate` with a duration or a timeline. */
-function parseDash(mpdUrl: string, xml: string): Plan {
+export function parseDash(mpdUrl: string, xml: string): Plan {
   const plan: Plan = { initSegment: null, segments: [] };
-  const representation = /<Representation\b([^>]*)>([\s\S]*?)<\/Representation>/i.exec(xml);
-  const attributesOfRepresentation = representation ? representation[1] : "";
-  const body = representation ? representation[2] : xml;
+  const representation = pickRepresentation(xml);
+  const attributesOfRepresentation = representation.attributes;
+  const body = representation.body || representation.context;
 
   const values = {
     RepresentationID: /id="([^"]*)"/.exec(attributesOfRepresentation)?.[1] ?? "",
@@ -128,8 +181,12 @@ function parseDash(mpdUrl: string, xml: string): Plan {
   const base =
     /<BaseURL>([^<]+)<\/BaseURL>/i.exec(body)?.[1] ?? /<BaseURL>([^<]+)<\/BaseURL>/i.exec(xml)?.[1] ?? "";
   const mediaBase = base ? absolute(mpdUrl, base.trim()) : mpdUrl;
+  // A template may sit on the representation, its adaptation set, or higher.
+  const scopes = [body, representation.context, xml];
+  const pick = (pattern: RegExp) =>
+    scopes.map((text) => pattern.exec(text)).find((match) => match !== null) ?? null;
 
-  const segmentList = /<SegmentList\b[^>]*>([\s\S]*?)<\/SegmentList>/i.exec(body);
+  const segmentList = pick(/<SegmentList\b[^>]*>([\s\S]*?)<\/SegmentList>/i);
   if (segmentList) {
     const init = /<Initialization\b[^>]*sourceURL="([^"]+)"/i.exec(segmentList[1])?.[1];
     if (init) plan.initSegment = absolute(mediaBase, init);
@@ -140,7 +197,7 @@ function parseDash(mpdUrl: string, xml: string): Plan {
     return plan;
   }
 
-  const template = /<SegmentTemplate\b([^>]*)\/?>/i.exec(body);
+  const template = pick(/<SegmentTemplate\b([^>]*)\/?>/i);
   if (!template) return plan;
   const attributes = template[1];
   const init = /initialization="([^"]+)"/i.exec(attributes)?.[1];
@@ -155,7 +212,7 @@ function parseDash(mpdUrl: string, xml: string): Plan {
     plan.segments.push({ url: absolute(mediaBase, url), key: null, sequence: plan.segments.length });
   };
 
-  const timeline = /<SegmentTimeline>([\s\S]*?)<\/SegmentTimeline>/i.exec(body);
+  const timeline = pick(/<SegmentTimeline>([\s\S]*?)<\/SegmentTimeline>/i);
   if (timeline) {
     let time = 0;
     let number = startNumber;
@@ -165,7 +222,9 @@ function parseDash(mpdUrl: string, xml: string): Plan {
       const repeat = Number(/r="(-?\d+)"/.exec(match[1])?.[1] ?? 0);
       const startTime = /t="(\d+)"/.exec(match[1])?.[1];
       if (startTime) time = Number(startTime);
-      const count = repeat >= 0 ? repeat + 1 : 1;
+      // `r="-1"` repeats until the period ends: one segment would cut the video short.
+      if (repeat < 0) throw new Error('DASH 时间线用 r="-1"（重复到结尾），暂不支持；请用 aria2 或其他工具下载');
+      const count = repeat + 1;
       for (let index = 0; index < count && index < 5000; index += 1) {
         push(number, time);
         time += duration;
@@ -177,9 +236,10 @@ function parseDash(mpdUrl: string, xml: string): Plan {
 
   const periodDuration = /<Period\b[^>]*duration="([^"]+)"/.exec(xml)?.[1];
   const segmentDuration = Number(/duration="(\d+)"/.exec(attributes)?.[1] ?? 0);
-  if (periodDuration && segmentDuration > 0) {
-    const seconds = Number(periodDuration.replace(/[^0-9.]/g, ""));
-    const total = Math.max(1, Math.round((seconds * timescale) / segmentDuration));
+  // PT1H2M3S is 3723 s, not 123: dropping the letters would keep ~3% of the segments.
+  const periodSeconds = periodDuration ? isoDurationSeconds(periodDuration) : 0;
+  if (periodSeconds > 0 && segmentDuration > 0) {
+    const total = Math.max(1, Math.round((periodSeconds * timescale) / segmentDuration));
     for (let index = 0; index < Math.min(total, 5000); index += 1) push(startNumber + index, 0);
   }
   return plan;
@@ -198,15 +258,36 @@ async function fetchBytes(
   return bytes;
 }
 
+/** The key bytes for a URI, fetched once per download (the workers share this map). */
+function keyFor(
+  key: HlsKey,
+  referer: string | null,
+  extra: string[],
+  signal: AbortSignal,
+  cache: Map<string, Promise<Uint8Array>>,
+): Promise<Uint8Array> {
+  let pending = cache.get(key.uri);
+  if (!pending) {
+    pending = fetchBytes(key.uri, referer, extra, signal);
+    cache.set(key.uri, pending);
+    void pending.catch(() => cache.delete(key.uri));
+  }
+  return pending;
+}
+
 async function decrypt(
   bytes: Uint8Array,
   key: HlsKey,
   iv: Uint8Array,
+  referer: string | null,
   extra: string[],
   signal: AbortSignal,
+  cache: Map<string, Promise<Uint8Array>>,
 ): Promise<Uint8Array> {
   if (key.method !== "AES-128") throw new Error(`不支持的分片加密：${key.method}`);
-  const keyBytes = await fetchBytes(key.uri, null, extra, signal);
+  // The key request needs the same Referer the segments did, or a protecting
+  // site answers 403 and every segment behind it fails.
+  const keyBytes = await keyFor(key, referer, extra, signal, cache);
   const cryptoKey = await crypto.subtle.importKey("raw", keyBytes, { name: "AES-CBC" }, false, ["decrypt"]);
   const plain = await crypto.subtle.decrypt({ name: "AES-CBC", iv }, cryptoKey, bytes);
   return new Uint8Array(plain);
@@ -226,13 +307,30 @@ function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
+/**
+ * The PowerShell script that concatenates the parts in name order. `cmd /c
+ * copy /b` is not usable: nsh escapes an argument's `"` as `\"`, which cmd.exe
+ * does not read back, and cmd treats an unquoted `&` in a path as a new command.
+ */
+export function joinPartsScript(partsDir: string, outPath: string): string {
+  const quote = (value: string) => `'${value.replace(/'/g, "''")}'`;
+  return [
+    `$out = [System.IO.File]::Create(${quote(outPath)})`,
+    "try {",
+    `  Get-ChildItem -LiteralPath ${quote(partsDir)} -Filter 'part-*.bin' | Sort-Object Name | ForEach-Object {`,
+    "    $in = [System.IO.File]::OpenRead($_.FullName)",
+    "    try { $in.CopyTo($out) } finally { $in.Dispose() }",
+    "  }",
+    "} finally { $out.Dispose() }",
+  ].join("\n");
+}
+
 /** Joins the numbered parts in name order with the platform's own tool. */
 async function joinParts(partsDir: string, outPath: string): Promise<void> {
   await removeIfPresent(outPath);
   if (platform() === "windows") {
-    const result = await run("cmd", ["/c", `cd /d "${partsDir}" && copy /b part-*.bin "${outPath}"`], {
-      timeoutMs: 300000,
-    });
+    const { command, args } = powerShellCommand(joinPartsScript(partsDir, outPath));
+    const result = await run(command, args, { timeoutMs: 300000 });
     if (result.code !== 0) throw new Error(result.stderr.trim() || "合并分片失败");
     return;
   }
@@ -267,19 +365,22 @@ export function startPlaylist(spec: PlaylistSpec, hooks: TransferHooks): Transfe
       const response = await fetch(spec.url, { headers, redirect: "follow", signal: controller.signal });
       if (!response.ok) throw new Error(`读取播放列表失败 HTTP ${response.status}`);
       const text = await response.text();
+      // A short link or a signed CDN address moves the playlist: its segments
+      // are relative to the address that answered, not the link the user typed.
+      const playlistUrl = response.url || spec.url;
 
       let plan: Plan;
       if (spec.playlist === "dash") {
-        plan = parseDash(spec.url, text);
+        plan = parseDash(playlistUrl, text);
       } else if (/#EXT-X-STREAM-INF/.test(text)) {
         hooks.phase("选择清晰度");
-        const variant = pickVariant(spec.url, text);
+        const variant = pickVariant(playlistUrl, text);
         if (!variant) throw new Error("主播放列表里没有可用清晰度");
         const nested = await fetch(variant, { headers, redirect: "follow", signal: controller.signal });
         if (!nested.ok) throw new Error(`读取媒体播放列表失败 HTTP ${nested.status}`);
-        plan = parseHls(variant, await nested.text());
+        plan = parseHls(nested.url || variant, await nested.text());
       } else {
-        plan = parseHls(spec.url, text);
+        plan = parseHls(playlistUrl, text);
       }
 
       if (plan.segments.length === 0) throw new Error("播放列表里没有分片");
@@ -298,6 +399,7 @@ export function startPlaylist(spec: PlaylistSpec, hooks: TransferHooks): Transfe
       let next = 0;
       let completed = 0;
       let written = 0;
+      const keys = new Map<string, Promise<Uint8Array>>();
       const worker = async () => {
         for (;;) {
           const position = next;
@@ -305,7 +407,9 @@ export function startPlaylist(spec: PlaylistSpec, hooks: TransferHooks): Transfe
           next += 1;
           const task = tasks[position];
           let bytes = await fetchBytes(task.url, spec.referer, spec.headers, controller.signal);
-          if (task.key && task.iv) bytes = await decrypt(bytes, task.key, task.iv, spec.headers, controller.signal);
+          if (task.key && task.iv) {
+            bytes = await decrypt(bytes, task.key, task.iv, spec.referer, spec.headers, controller.signal, keys);
+          }
           await writeFile(join(spec.partsDir, task.name), bytes);
           completed += 1;
           written += bytes.length;

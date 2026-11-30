@@ -20,7 +20,7 @@
 **下载**
 - 直链下载：`http(s)` 任意文件，先探测大小、类型、文件名（`Content-Disposition` 优先），再开始传输；探测失败（需要代理、服务器拒绝 HEAD）时交给下载引擎直接下。
 - 断点续传：暂停、退出后重新开始都从已下载的字节接着走（aria2c / curl）。
-- 多引擎：随包 `aria2c`（多线程 + 分片）→ 系统 `aria2c` → `curl`（单连接，系统自带）→ 内置 fetch 引擎（≤ 8 MB，找不到外部工具时兜底），自动回退。
+- 多引擎：随包 `aria2c`（多线程 + 分片）→ 系统 `aria2c` → `curl`（单连接，系统自带）→ 内置 fetch 引擎（≤ 7 MB，找不到外部工具时兜底），自动回退。
 - 队列与并发：同时任务数 1–8，单文件连接数 1–16。
 - 优先级：高 / 普通 / 低，调度器按优先级出队；右键可「立即开始」。
 - 进度、速度、剩余时间实时刷新；暂停 / 继续 / 重试 / 打开 / 在文件夹中显示 / 移除。
@@ -130,7 +130,7 @@ brew install aria2        # macOS
 sudo apt install aria2    # Debian / Ubuntu
 ```
 
-> 纯内置引擎一次 `writeFile` 最多 8 MB（运行时限制），所以大文件必须有 `curl` 或 `aria2c`。macOS、Windows 10+ 和多数 Linux 都自带 curl。
+> 纯内置引擎一次 `writeFile` 最多 8 MB、整份文件上限 7 MB（运行时限制），所以大文件必须有 `curl` 或 `aria2c`。macOS、Windows 10+ 和多数 Linux 都自带 curl。
 
 ## 内置 aria2c（随包分发）
 
@@ -181,8 +181,8 @@ tools/build-extension.sh --reset        # 还原 lib/extension-asset.ts 的 stub
 | --- | --- | --- |
 | `aria2c` | 随包优先，其次系统安装（可在设置里关闭） | 多连接分片、断点续传、限速、磁力 / 种子 |
 | `curl` | 没有 aria2c 时 | 断点续传（`--continue-at -`，服务器不支持 Range 时自动重下一次）、限速 |
-| 内置 fetch | 前两者都不可用，或文件 ≤ 8 MB | 流式读取、写入磁盘；超限会明确报错 |
-| 分段引擎 | HLS / DASH | 并发 4 路拉分片、AES-128 解密、本地合并 |
+| 内置 fetch | 前两者都不可用，或文件 ≤ 7 MB | 流式读取、写入磁盘；超限会明确报错 |
+| 分段引擎 | HLS / DASH | 并发 4 路拉分片、AES-128 解密、本地合并；DASH 取最高带宽的那条轨道（不含独立音轨） |
 
 进度不靠解析引擎输出：传输期间轮询目标文件大小算进度和速度，所以三种引擎表现一致。磁力 / 种子是例外——文件由种子命名，尺寸只有 aria2 自己知道，于是读它每秒一行 `[#gid 44MiB/190MiB(23%) CN:15 DL:9.9MiB]` 的摘要。
 
@@ -328,7 +328,7 @@ macOS 包默认是临时签名（ad hoc）：它的 designated requirement 就�
 
 - 网页预览版不能把文件写到你磁盘上（只有页面存储），下载请用桌面应用。
 - 直接 `nsh package` 不会自动准备 sidecar；没有 sidecar 的包会回退到系统 aria2c / curl。
-- 内置引擎单文件上限 8 MB，见上文；装 curl / aria2c 就没有这个限制。
+- 内置引擎单文件上限 7 MB，见上文；装 curl / aria2c 就没有这个限制。
 - 磁力与本地 `.torrent` 必须有 aria2c；没有时会直接说明要装什么，而不是排队后失败。
 - Windows arm64 包里的 aria2c 是官方 x86_64 构建，依赖 Windows 11 on Arm 的 x64 模拟；更老的 ARM Windows 可能需要自行安装原生引擎。
 - Windows 安装包按架构区分：x64 用 `windows-x86_64`，Windows on Arm 用 `windows-arm64`；安装器会拒绝不匹配的机型。装错架构启动会报 `0xc000007b`。

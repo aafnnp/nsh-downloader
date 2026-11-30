@@ -88,11 +88,6 @@ export function normalizeProxy(raw: string): string {
   }
 }
 
-/** Whether a text is a magnet link rather than a web link. */
-export function looksLikeMagnet(raw: string): boolean {
-  return /^magnet:/i.test(raw.trim());
-}
-
 /** Every web link and magnet link in a text. Duplicates are dropped. */
 export function extractUrls(text: string): string[] {
   const found: string[] = [];
