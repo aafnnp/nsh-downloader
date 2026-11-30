@@ -1,5 +1,5 @@
 import { expect, open, test, type App } from "nsh/test";
-import { readFile } from "fs/promises";
+import { readdir, readFile, stat } from "fs/promises";
 import { join } from "path";
 import processModule from "process";
 
@@ -23,6 +23,7 @@ interface StoredItem {
   received: number;
   engine: string;
   error: string | null;
+  phase: string | null;
 }
 
 /** How many key requests the fixture has served so far (0 before it wrote any). */
@@ -56,14 +57,31 @@ async function add(app: App, url: string, referer?: string): Promise<void> {
   await app.press("id:dialog-submit");
 }
 
+/** What the merge has produced so far: the output's size and the parts left (`-1` when absent). */
+async function mergeState(item: StoredItem): Promise<string> {
+  const out = await stat(join(item.dir, item.filename)).then((entry) => entry.size, () => -1);
+  const parts = await readdir(join(item.dir, `.${item.filename}.parts`)).then(
+    (names) => names.length,
+    () => -1,
+  );
+  return `out=${out} parts=${parts}`;
+}
+
 async function waitDone(app: App): Promise<StoredItem> {
   // "已完成" is a sidebar label that is always on screen, so poll the item.
   const deadline = Date.now() + 90000;
+  let next = 0;
   let item: StoredItem | undefined;
   while (Date.now() < deadline) {
     const state = JSON.parse(app.storage()[KEY] ?? "{}") as { items?: StoredItem[] };
     item = state.items?.[0];
     if (item?.status === "done" || item?.status === "failed") break;
+    // A merge that never settles leaves the item on "合并分片": the output's
+    // growth tells a slow join from a stuck one.
+    if (item && Date.now() >= next) {
+      console.log("WAIT", item.status, item.phase, await mergeState(item));
+      next = Date.now() + 2000;
+    }
     await app.wait(250);
   }
   console.log("ITEM", JSON.stringify(item));
@@ -77,11 +95,30 @@ const CASES: [string, string][] = [["master", "hls/master.m3u8"]];
 if (!WINDOWS) CASES.push(["aes128", "hls/enc/index.m3u8"]);
 
 for (const [label, path] of CASES) {
+  // Opening the app takes most of a minute on a cold Windows runner, and the
+  // join waits for a shell there; the default 30 s is a unit-test budget.
   test(`an HLS playlist (${label}) becomes one file`, async () => {
     const app = await openApp();
     await add(app, `http://127.0.0.1:8123/${path}`);
     await waitDone(app);
-  });
+  }, 120_000);
+}
+
+if (WINDOWS) {
+  // How long a shell takes to start on this machine: the merge waits for one.
+  test("the host launches powershell", async () => {
+    const started = Date.now();
+    try {
+      const result = await processModule.run(
+        "powershell.exe",
+        ["-NoProfile", "-NonInteractive", "-Command", "exit 0"],
+        { timeoutMs: 60000 },
+      );
+      console.log("POWERSHELL", Date.now() - started, "ms", result.code, result.stderr.trim());
+    } catch (error) {
+      console.log("POWERSHELL", Date.now() - started, "ms", String(error));
+    }
+  }, 90000);
 }
 
 if (!WINDOWS) {
