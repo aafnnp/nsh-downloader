@@ -1,15 +1,21 @@
-import { platform } from "nsh";
+import processModule from "process";
 import { expect, test } from "nsh/test";
 import { mkdir, writeFile } from "fs/promises";
 import { join } from "path";
 import { removeTree, uniqueDir, uniquePath } from "../lib/paths";
+
+// The test module's own `platform` is the headless default (ios); the file
+// system whose rules these assert is the machine's.
+const NATIVE = processModule.platform;
+const WINDOWS = NATIVE === "windows";
+const LINUX = NATIVE === "linux";
 
 // These read and write real files, so they run here (run-e2e.sh grants a
 // temporary directory) rather than in the headless unit suite.
 const DIR = `/tmp/nsh-paths-${Date.now()}`;
 
 test("an empty file or a folder is a taken name, and so is a name another row claims", async () => {
-  if (platform.os === "windows") return;
+  if (WINDOWS) return;
   await mkdir(DIR, { recursive: true });
   await writeFile(join(DIR, "empty.mp4"), new Uint8Array(0));
   await mkdir(join(DIR, "folder.mp4"), { recursive: true });
@@ -23,7 +29,7 @@ test("an empty file or a folder is a taken name, and so is a name another row cl
 
 test("a claimed name stays claimed through case and Unicode aliasing", async () => {
   // APFS and NTFS answer the same file for both spellings; ext4 does not.
-  if (platform.os === "linux" || platform.os === "windows") return;
+  if (LINUX || WINDOWS) return;
   await mkdir(DIR, { recursive: true });
   expect(await uniquePath(DIR, "QUEUED.mp4", new Set([join(DIR, "queued.mp4")]))).toBe(
     join(DIR, "QUEUED (1).mp4"),
@@ -36,7 +42,7 @@ test("a claimed name stays claimed through case and Unicode aliasing", async () 
 });
 
 test("a long torrent name keeps the folder path within the file system's bound", async () => {
-  if (platform.os === "windows") return;
+  if (WINDOWS) return;
   await mkdir(DIR, { recursive: true });
   const path = await uniqueDir(DIR, `${"x".repeat(400)}.mkv`);
   expect(path.endsWith(".mkv")).toBe(true);

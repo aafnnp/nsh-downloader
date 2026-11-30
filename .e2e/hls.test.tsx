@@ -1,13 +1,16 @@
-import { platform } from "nsh";
 import { expect, open, test, type App } from "nsh/test";
 import { readFile } from "fs/promises";
 import { join } from "path";
+import processModule from "process";
 
 const KEY = "downloader.state.v1";
-const WINDOWS = platform.os === "windows";
+// The test module's own `platform` is the headless default (ios), not the
+// machine running it; `process.platform` is the machine.
+const NATIVE = processModule.platform;
+const WINDOWS = NATIVE === "windows";
 // The app must run on the host's own platform: joining the parts uses the
 // host's tools, and this is the test that reaches that step on Windows.
-const HOST = WINDOWS ? "windows" : platform.os === "linux" ? "linux" : "macos";
+const HOST = WINDOWS ? "windows" : NATIVE === "linux" ? "linux" : "macos";
 const DIR = WINDOWS ? "C:\\nshdl-out" : "/tmp/nshdl-out";
 const FIXTURES = WINDOWS ? "C:\\nshdl-e2e" : "/tmp/nshdl-e2e";
 // The fixture server appends a line per key.bin request here.
@@ -54,10 +57,15 @@ async function add(app: App, url: string, referer?: string): Promise<void> {
 }
 
 async function waitDone(app: App): Promise<StoredItem> {
-  await app.waitFor("text:已完成", { timeout: 90000 });
-  await app.wait(1200);
-  const state = JSON.parse(app.storage()[KEY] ?? "{}") as { items?: StoredItem[] };
-  const item = state.items?.[0];
+  // "已完成" is a sidebar label that is always on screen, so poll the item.
+  const deadline = Date.now() + 90000;
+  let item: StoredItem | undefined;
+  while (Date.now() < deadline) {
+    const state = JSON.parse(app.storage()[KEY] ?? "{}") as { items?: StoredItem[] };
+    item = state.items?.[0];
+    if (item?.status === "done" || item?.status === "failed") break;
+    await app.wait(250);
+  }
   console.log("ITEM", JSON.stringify(item));
   expect(item?.status).toBe("done");
   return item as StoredItem;
