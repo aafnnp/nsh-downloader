@@ -1,7 +1,10 @@
 import { expect, open, test, type App, type OpenOptions } from "nsh/test";
+import { join } from "path";
 import { hasExtensionArchive } from "./lib/extension";
 
 const KEY = "downloader.state.v1";
+// The app joins dir and name with the platform's separator; Windows uses `\`.
+const CLIP = join("/tmp/downloader-nsh-test", "clip.mp4");
 
 function seeded(items: unknown[] = [], dir = "/tmp/downloader-nsh-test") {
   return { [KEY]: JSON.stringify({ settings: { dir, autoStart: true }, items }) };
@@ -177,7 +180,7 @@ async function pressRemove(answer: string | null, disk: Map<string, number>) {
   const app = await inApp(STUB, undefined, [], alertAnswer(answer), disk);
   await addLink(app, "http://files.test/clip.mp4");
   await app.waitUntil(() => app.count("text:已完成") >= 2, { timeout: 10000 });
-  expect(disk.has("/tmp/downloader-nsh-test/clip.mp4")).toBe(true);
+  expect(disk.has(CLIP)).toBe(true);
   await app.press("label:移除 clip.mp4");
   return app;
 }
@@ -186,7 +189,7 @@ test("removing a download asks about the file, and 仅删除任务 keeps it", as
   const disk = new Map<string, number>();
   const app = await pressRemove("task", disk);
   await app.waitUntil(() => app.count("text:clip.mp4") === 0, { timeout: 5000 });
-  expect(disk.has("/tmp/downloader-nsh-test/clip.mp4")).toBe(true);
+  expect(disk.has(CLIP)).toBe(true);
 });
 
 test("the file goes too when the dialog says so", async () => {
@@ -194,7 +197,7 @@ test("the file goes too when the dialog says so", async () => {
   const app = await pressRemove("files", disk);
   await app.waitUntil(() => app.count("text:clip.mp4") === 0, { timeout: 5000 });
   // The row leaves first; the unlink follows the cancel settling.
-  await app.waitUntil(() => !disk.has("/tmp/downloader-nsh-test/clip.mp4"), { timeout: 5000 });
+  await app.waitUntil(() => !disk.has(CLIP), { timeout: 5000 });
 });
 
 test("closing the dialog leaves the download in place", async () => {
