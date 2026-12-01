@@ -1,9 +1,7 @@
 import { colorScheme, setColorScheme, Text, View } from "nsh";
 import { Button, Input } from "nsh/base";
 import { Menu, isAvailable as desktopMenu, titleBar, type MenuItem } from "nsh/desktop";
-import { formatSpeed } from "../lib/format";
 import {
-  activeCount,
   engineHint,
   engineInfo,
   engineScan,
@@ -15,7 +13,6 @@ import {
   retryMany,
   selection,
   settings,
-  totalSpeed,
   updateSettings,
 } from "../store";
 import { speedModeLabel, type SpeedMode } from "../model";
@@ -114,9 +111,7 @@ export function TopBar(props: TopBarProps) {
           </View>
           <View class="hidden flex-col gap-0.5 md:flex" style={{ minWidth: 0 }}>
             <Text class="text-[13px] font-semibold text-foreground">Downloader</Text>
-            <Text class="text-[10px] text-muted-foreground">
-              {activeCount() > 0 ? `${formatSpeed(totalSpeed())} · ${activeCount()} 个进行中` : `${items().length} 个任务`}
-            </Text>
+            <Text class="text-[10px] text-muted-foreground">{items().length} 个任务</Text>
           </View>
         </View>
 

@@ -347,6 +347,60 @@ export function statusTone(status: Status): string {
   }
 }
 
+/** The six list groups: seven statuses, `queued` and `preparing` sharing one. */
+export type GroupKey = "running" | "queued" | "paused" | "failed" | "done" | "canceled";
+
+export const GROUP_ORDER: GroupKey[] = ["running", "queued", "paused", "failed", "done", "canceled"];
+
+export const GROUP_LABEL: Record<GroupKey, string> = {
+  running: "进行中",
+  queued: "排队",
+  paused: "已暂停",
+  failed: "失败",
+  done: "已完成",
+  canceled: "已取消",
+};
+
+export function groupOf(status: Status): GroupKey {
+  switch (status) {
+    case "running":
+      return "running";
+    case "queued":
+    case "preparing":
+      return "queued";
+    case "paused":
+      return "paused";
+    case "failed":
+      return "failed";
+    case "done":
+      return "done";
+    case "canceled":
+      return "canceled";
+  }
+}
+
+export interface ItemGroup {
+  group: GroupKey;
+  /** In the order given, which the page has already sorted. */
+  items: Item[];
+}
+
+/**
+ * Split the list into the groups it shows, in group order; empty groups are
+ * left out. `keep` holds rows that just finished, each under the group it
+ * still belongs to until its highlight ends.
+ */
+export function arrangeRows(items: Item[], keep: ReadonlyMap<string, GroupKey>): ItemGroup[] {
+  const buckets = new Map<GroupKey, Item[]>();
+  for (const item of items) {
+    const group = keep.get(item.id) ?? groupOf(item.status);
+    const bucket = buckets.get(group);
+    if (bucket) bucket.push(item);
+    else buckets.set(group, [item]);
+  }
+  return GROUP_ORDER.filter((group) => buckets.has(group)).map((group) => ({ group, items: buckets.get(group)! }));
+}
+
 export const PRIORITY_ORDER: Priority[] = ["high", "normal", "low"];
 
 export const PRIORITY_RANK: Record<Priority, number> = { high: 0, normal: 1, low: 2 };

@@ -14,9 +14,13 @@ import {
 import { Aria2Progress, parseAria2Summary, shouldRestart } from "./lib/transfer";
 import { SpeedMeter } from "./lib/speed";
 import { parseGnomeProxy, parseKdeProxy, parseScutilProxy, parseWindowsProxy } from "./lib/systemProxy";
-import { formatSpeed } from "./lib/format";
+import { formatSpeed, formatVolume } from "./lib/format";
+import { advance, samplesFor, type History } from "./lib/history";
+import { sparklinePoints } from "./lib/sparkline";
 import {
+  arrangeRows,
   categoryOfKind,
+  groupOf,
   inScheduleWindow,
   isTorrentUrl,
   kindBadge,
@@ -24,6 +28,8 @@ import {
   speedLimitKb,
   speedModeLabel,
   validClock,
+  type Item,
+  type Status,
 } from "./model";
 
 test("a proxy takes a bare host:port, a scheme, and refuses a value with no port", () => {
@@ -226,6 +232,13 @@ test("a stalled transfer reads 0 B/s rather than a dash", () => {
   expect(formatSpeed(1536)).toBe("1.50 KB/s");
 });
 
+test("the list volume shares one unit so it stays on one line", () => {
+  expect(formatVolume(3006477107, 4294967296)).toBe("2.80 / 4.00 GB · 70%");
+  expect(formatVolume(512, 1024)).toBe("512 B / 1.00 KB · 50%");
+  expect(formatVolume(0, 4294967296)).toBe("4.00 GB");
+  expect(formatVolume(0, 0)).toBe("—");
+});
+
 test("a macOS system proxy is the enabled HTTPS, HTTP or SOCKS entry", () => {
   const scutil = [
     "<dictionary> {",
@@ -417,4 +430,124 @@ test("a Windows download opens with explorer, the path kept as one argument", ()
   expect(openerFor("windows", path)).toEqual({ command: "explorer.exe", args: [path] });
   expect(openerFor("macos", "/Users/a/x & y.pdf")).toEqual({ command: "open", args: ["/Users/a/x & y.pdf"] });
   expect(openerFor("linux", "/home/a/x.pdf")).toEqual({ command: "xdg-open", args: ["/home/a/x.pdf"] });
+});
+
+function download(id: string, status: Status, changes: Partial<Item> = {}): Item {
+  return {
+    id,
+    url: `https://example.com/${id}.mp4`,
+    filename: `${id}.mp4`,
+    dir: "/tmp",
+    kind: "video",
+    category: "video",
+    status,
+    total: 100,
+    received: 0,
+    offset: 0,
+    speed: 0,
+    error: null,
+    phase: null,
+    engine: null,
+    playlist: null,
+    torrent: false,
+    torrentFile: null,
+    referer: null,
+    headers: [],
+    description: "",
+    priority: "normal",
+    limitKb: null,
+    createdAt: 0,
+    startedAt: null,
+    finishedAt: null,
+    ...changes,
+  };
+}
+
+test("history appends one sample per running tick and keeps the last 60", () => {
+  let history: History = new Map();
+  for (let tick = 0; tick < 70; tick++) {
+    history = advance(history, [download("a", "running", { speed: tick, received: tick })]);
+  }
+  const samples = samplesFor(history, "a");
+  expect(samples.length).toBe(60);
+  expect(samples[0]).toBe(10);
+  expect(samples.at(-1)).toBe(69);
+});
+
+test("a received count that goes backwards restarts the curve", () => {
+  let history = advance(new Map(), [download("a", "running", { speed: 1, received: 100 })]);
+  history = advance(history, [download("a", "running", { speed: 2, received: 200 })]);
+  expect(samplesFor(history, "a")).toEqual([1, 2]);
+  history = advance(history, [download("a", "running", { speed: 3, received: 0 })]);
+  expect(samplesFor(history, "a")).toEqual([3]);
+});
+
+test("a paused row freezes its curve, and a continuing resume appends to it", () => {
+  let history = advance(new Map(), [download("a", "running", { speed: 4, received: 100 })]);
+  history = advance(history, [download("a", "paused", { speed: 0, received: 100 })]);
+  expect(samplesFor(history, "a")).toEqual([4]);
+  history = advance(history, [download("a", "running", { speed: 5, received: 100 })]);
+  expect(samplesFor(history, "a")).toEqual([4, 5]);
+});
+
+test("queued and preparing keep the record; paused and failed do not move it", () => {
+  let history = advance(new Map(), [download("a", "running", { speed: 7, received: 10 })]);
+  for (const status of ["queued", "preparing", "paused", "failed"] as Status[]) {
+    history = advance(history, [download("a", status, { speed: 0, received: 20 })]);
+    expect(samplesFor(history, "a")).toEqual([7]);
+    expect(history.get("a")?.received).toBe(10);
+  }
+});
+
+test("done and canceled drop the record, and so does a removed id", () => {
+  const running = advance(new Map(), [download("a", "running", { speed: 1, received: 1 })]);
+  expect(samplesFor(advance(running, [download("a", "done")]), "a")).toEqual([]);
+  expect(samplesFor(advance(running, [download("a", "canceled")]), "a")).toEqual([]);
+  expect(samplesFor(advance(running, []), "a")).toEqual([]);
+});
+
+test("a sparkline scales its samples to the peak; an empty one has no points", () => {
+  expect(sparklinePoints([], 10, 10)).toEqual([]);
+  expect(sparklinePoints([0], 10, 10)).toEqual([
+    [0, 10],
+    [10, 10],
+  ]);
+  expect(sparklinePoints([10, 5], 10, 11)).toEqual([
+    [0, 1],
+    [10, 6],
+  ]);
+  expect(sparklinePoints([0, 0], 10, 11)).toEqual([
+    [0, 11],
+    [10, 11],
+  ]);
+});
+
+test("every status lands in one of six groups", () => {
+  expect(groupOf("running")).toBe("running");
+  expect(groupOf("queued")).toBe("queued");
+  expect(groupOf("preparing")).toBe("queued");
+  expect(groupOf("paused")).toBe("paused");
+  expect(groupOf("failed")).toBe("failed");
+  expect(groupOf("done")).toBe("done");
+  expect(groupOf("canceled")).toBe("canceled");
+});
+
+test("groups keep their order and their rows' order, and empty ones are hidden", () => {
+  const groups = arrangeRows(
+    [
+      download("done", "done"),
+      download("run", "running"),
+      download("queue", "queued"),
+      download("pause", "paused"),
+    ],
+    new Map(),
+  );
+  expect(groups.map((group) => group.group)).toEqual(["running", "queued", "paused", "done"]);
+  expect(groups[0].items.map((item) => item.id)).toEqual(["run"]);
+});
+
+test("a row that just finished stays in the group it came from", () => {
+  const groups = arrangeRows([download("a", "done")], new Map([["a", "running"]]));
+  expect(groups.length).toBe(1);
+  expect(groups[0].group).toBe("running");
 });

@@ -1,7 +1,8 @@
-import { Clipboard, Text, View, type ContextMenuEvent, type PressEvent } from "nsh";
+import { Clipboard, Text, View, windowSize, type ContextMenuEvent, type PressEvent, type ViewRef } from "nsh";
 import { Button, Checkbox, Progress } from "nsh/base";
 import { Menu, isAvailable as desktopMenu, type MenuItem } from "nsh/desktop";
-import { formatBytes, formatEta, formatPercent, formatSpeed, hostOf, percentOf } from "../lib/format";
+import { formatEta, formatSpeed, formatVolume, hostOf, percentOf } from "../lib/format";
+import { historySamples, historyVersion } from "../lib/history";
 import { openDownloaded, revealInFolder } from "../lib/paths";
 import { confirmRemove } from "../lib/removeTasks";
 import {
@@ -19,14 +20,19 @@ import {
   PRIORITY_ORDER,
   priorityLabel,
   statusLabel,
-  statusTone,
   type Item,
   type Priority,
 } from "../model";
+import { SpeedSparkline } from "./SpeedSparkline";
 
 export interface DownloadRowProps {
   item: () => Item;
   selected: boolean;
+  /** Just finished: held in its old group for a moment. */
+  highlight?: boolean;
+  /** The keyboard cursor is on this row. */
+  cursor?: boolean;
+  rowRef?: (node: ViewRef) => void;
   onToggleSelect: () => void;
   onSelect: (additive: boolean) => void;
   onRemove: () => void;
@@ -40,6 +46,9 @@ const SPEED_CHOICES: { label: string; value: number | null }[] = [
   { label: "1 MB/s", value: 1024 },
   { label: "4 MB/s", value: 4096 },
 ];
+
+/** Icon buttons stay visually small; the pointer target reaches 24×24. */
+const HIT_SLOP = { left: 1, right: 1, top: 2, bottom: 2 };
 
 function priorityGlyph(priority: Priority): string {
   switch (priority) {
@@ -59,6 +68,7 @@ function rowActions(item: Item, props: DownloadRowProps) {
         <Button
           accessibilityLabel={`暂停 ${item.filename}`}
           onPress={() => pause(item.id)}
+          hitSlop={HIT_SLOP}
           class="rounded-(--radius) px-1.5 py-1 hover:bg-muted active:opacity-60"
         >
           <Text class="text-[11px] text-muted-foreground">⏸</Text>
@@ -68,6 +78,7 @@ function rowActions(item: Item, props: DownloadRowProps) {
         <Button
           accessibilityLabel={`继续 ${item.filename}`}
           onPress={() => resume(item.id)}
+          hitSlop={HIT_SLOP}
           class="rounded-(--radius) px-1.5 py-1 hover:bg-muted active:opacity-60"
         >
           <Text class="text-[11px] text-primary">▶</Text>
@@ -77,6 +88,7 @@ function rowActions(item: Item, props: DownloadRowProps) {
         <Button
           accessibilityLabel={`重试 ${item.filename}`}
           onPress={() => retry(item.id)}
+          hitSlop={HIT_SLOP}
           class="rounded-(--radius) px-1.5 py-1 hover:bg-muted active:opacity-60"
         >
           <Text class="text-[11px] text-primary">⟳</Text>
@@ -86,6 +98,7 @@ function rowActions(item: Item, props: DownloadRowProps) {
         <Button
           accessibilityLabel={`打开 ${item.filename}`}
           onPress={() => void openDownloaded(item.torrent ? item.dir : `${item.dir}/${item.filename}`)}
+          hitSlop={HIT_SLOP}
           class="rounded-(--radius) px-1.5 py-1 hover:bg-muted active:opacity-60"
         >
           <Text class="text-[11px] text-foreground">↗</Text>
@@ -93,6 +106,7 @@ function rowActions(item: Item, props: DownloadRowProps) {
         <Button
           accessibilityLabel={`在文件夹中显示 ${item.filename}`}
           onPress={() => void revealInFolder(item.torrent ? item.dir : `${item.dir}/${item.filename}`)}
+          hitSlop={HIT_SLOP}
           class="rounded-(--radius) px-1.5 py-1 hover:bg-muted active:opacity-60"
         >
           <Text class="text-[11px] text-muted-foreground">⌕</Text>
@@ -101,6 +115,7 @@ function rowActions(item: Item, props: DownloadRowProps) {
       <Button
         accessibilityLabel={`移除 ${item.filename}`}
         onPress={props.onRemove}
+        hitSlop={HIT_SLOP}
         class="rounded-(--radius) px-1.5 py-1 hover:bg-muted active:opacity-60"
       >
         <Text class="text-[11px] text-muted-foreground">✕</Text>
@@ -157,8 +172,46 @@ function contextMenu(item: Item): MenuItem[] {
 
 export function DownloadRow(props: DownloadRowProps) {
   const item = () => props.item();
-  const percent = () => percentOf(item().received, item().total);
   const meta = () => CATEGORY_META[item().category];
+  const atLeast = (width: number) => windowSize().width >= width;
+
+  const source = () => {
+    const base = item().description || (item().torrent ? `磁力 · ${meta().label}` : `${hostOf(item().url)} · ${meta().label}`);
+    return `${base}${item().phase ? ` · ${item().phase}` : ""}${item().playlist === "dash" ? " · DASH 不含音频" : ""}`;
+  };
+  const error = () => (item().status === "failed" ? item().error ?? "" : "");
+  // The source segment goes at narrow widths; a failure's reason stays.
+  const detail = () => error() || (atLeast(768) ? source() : "");
+  const subtitleLabel = () => [item().filename, statusLabel(item().status), error(), source()].filter(Boolean).join("，");
+
+  const volume = () => formatVolume(item().received, item().total);
+
+  const dotClass = () =>
+    item().status === "running"
+      ? "bg-primary"
+      : item().status === "done"
+        ? "bg-success"
+        : item().status === "failed"
+          ? "bg-destructive"
+          : "bg-muted-foreground";
+
+  const progressClass = () =>
+    item().status === "running"
+      ? "bg-primary"
+      : item().status === "done"
+        ? "bg-success"
+        : item().status === "failed"
+          ? "bg-destructive"
+          : "bg-muted-foreground";
+
+  const background = () =>
+    `${props.cursor ? "ring-2 ring-ring " : ""}${
+      props.selected
+        ? "border-b border-border bg-accent/70"
+        : props.highlight
+          ? "border-b border-border bg-primary/10"
+          : "border-b border-border hover:bg-raised"
+    }`;
 
   const onContextMenu = (event: ContextMenuEvent) => {
     if (!desktopMenu) return;
@@ -175,11 +228,8 @@ export function DownloadRow(props: DownloadRowProps) {
 
   return (
     <View
-      class={
-        props.selected
-          ? "flex-row items-center gap-2 border-b border-border bg-accent/70 px-3 py-1.5"
-          : "flex-row items-center gap-2 border-b border-border px-3 py-1.5 hover:bg-raised"
-      }
+      ref={props.rowRef}
+      class={`relative flex-row items-center gap-2 px-3 py-1.5 ${background()}`}
       onPress={onPress}
       onContextMenu={onContextMenu}
     >
@@ -196,9 +246,11 @@ export function DownloadRow(props: DownloadRowProps) {
         }
       />
 
-      <View class={`size-7 items-center justify-center rounded-(--radius) ${meta().tone}`}>
-        <Text class="text-[8px] font-bold tracking-wide">{meta().badge}</Text>
-      </View>
+      <If when={atLeast(768)}>
+        <View class={`size-7 items-center justify-center rounded-(--radius) ${meta().tone}`}>
+          <Text class="text-[8px] font-bold tracking-wide">{meta().badge}</Text>
+        </View>
+      </If>
 
       <View class="flex-1 gap-0.5" style={{ minWidth: 0 }}>
         <View class="flex-row items-center gap-1">
@@ -214,57 +266,68 @@ export function DownloadRow(props: DownloadRowProps) {
             {item().filename}
           </Text>
         </View>
-        <Text class="text-[10px] text-muted-foreground" style={{ numberOfLines: 1, textOverflow: "ellipsis" }}>
-          {item().description || (item().torrent ? `磁力 · ${meta().label}` : `${hostOf(item().url)} · ${meta().label}`)}
-          {item().phase ? ` · ${item().phase}` : ""}
-          {item().playlist === "dash" ? " · DASH 不含音频" : ""}
-        </Text>
+        <View class="flex-row items-center gap-1" accessibilityLabel={subtitleLabel()}>
+          <View class={`size-1.5 shrink-0 rounded-full ${dotClass()}`} />
+          <Text class="text-[10px] text-muted-foreground" style={{ numberOfLines: 1 }}>
+            {statusLabel(item().status)}
+          </Text>
+          <If when={detail() !== ""}>
+            <Text
+              class="flex-1 text-[10px] text-muted-foreground"
+              style={{ numberOfLines: 1, textOverflow: "ellipsis" }}
+            >
+              {detail()}
+            </Text>
+          </If>
+        </View>
       </View>
 
-      <Text class="w-20 text-[11px] text-muted-foreground" style={{ textAlign: "right" }}>
-        {item().total > 0 ? formatBytes(item().total) : item().received > 0 ? formatBytes(item().received) : "—"}
-      </Text>
-
-      <View class="w-16 flex-row items-center gap-1">
-        <View class={`size-1.5 rounded-full ${item().status === "running" ? "bg-primary" : item().status === "done" ? "bg-success" : item().status === "failed" ? "bg-destructive" : "bg-muted-foreground"}`} />
-        <Text class="text-[11px] text-muted-foreground" style={{ numberOfLines: 1 }}>
-          {statusLabel(item().status)}
+      <If when={atLeast(700)}>
+        <Text
+          class="w-[132px] text-[11px] text-muted-foreground"
+          style={{ textAlign: "right", fontVariant: ["tabular-nums"], numberOfLines: 1 }}
+        >
+          {volume()}
         </Text>
-      </View>
+      </If>
 
-      <View class="hidden w-36 flex-row items-center gap-1.5 lg:flex">
-        <Progress
-          value={percent()}
-          indeterminate={item().total === 0 && item().status === "running"}
-          accessibilityLabel={`${item().filename} 的进度`}
-          class="flex-1"
-          trackClass="h-1.5 rounded-(--radius-pill) bg-track overflow-hidden"
-          indicatorClass="h-1.5 rounded-(--radius-pill) bg-primary"
-        />
-        <Text class="w-9 text-[10px] text-muted-foreground" style={{ textAlign: "right" }}>
-          {formatPercent(item().received, item().total)}
-        </Text>
-      </View>
-
-      <View class="w-20 justify-end">
-        <Text class="text-[11px] text-muted-foreground">
+      <View class="flex-row items-center gap-1.5" style={{ width: 142 }}>
+        <Text
+          class="w-20 text-[11px] text-muted-foreground"
+          style={{ textAlign: "right", fontVariant: ["tabular-nums"] }}
+        >
           {item().status === "running" ? formatSpeed(item().speed) : "—"}
         </Text>
+        <SpeedSparkline
+          class="h-4 w-14 shrink-0"
+          height={16}
+          redraw={() => historyVersion()}
+          samples={() => historySamples(item().id)}
+        />
       </View>
 
-      <View class="hidden w-16 justify-end xl:flex">
-        <Text class="text-[11px] text-muted-foreground">
-          {item().status === "running" && item().total > 0 && item().speed > 1
-            ? formatEta((item().total - item().received) / item().speed)
-            : item().status === "done"
-              ? "完成"
-              : "—"}
-        </Text>
-      </View>
+      <If when={atLeast(1280)}>
+        <View class="w-16 justify-end">
+          <Text class="text-[11px] text-muted-foreground" style={{ fontVariant: ["tabular-nums"] }}>
+            {item().status === "running" && item().total > 0 && item().speed > 1
+              ? formatEta((item().total - item().received) / item().speed)
+              : item().status === "done"
+                ? "完成"
+                : "—"}
+          </Text>
+        </View>
+      </If>
 
-      <View class="w-20 items-end">
-        {rowActions(item(), props)}
-      </View>
+      <View class="w-20 items-end">{rowActions(item(), props)}</View>
+
+      <Progress
+        value={percentOf(item().received, item().total)}
+        indeterminate={item().total === 0 && item().status === "running"}
+        accessibilityLabel={`${item().filename} 的进度`}
+        class="absolute bottom-0 left-0 right-0"
+        trackClass="h-0.5 bg-transparent"
+        indicatorClass={`h-0.5 ${progressClass()}`}
+      />
     </View>
   );
 }

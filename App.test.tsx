@@ -1,4 +1,4 @@
-import { expect, open, test, type App, type OpenOptions } from "nsh/test";
+import { expect, open, test, type AccessibilityNode, type App, type OpenOptions } from "nsh/test";
 import { join } from "path";
 import { hasExtensionArchive } from "./lib/extension";
 
@@ -420,4 +420,207 @@ test("browser integration offers the extension archive and its address", async (
       timeout: 5000,
     });
   }
+});
+
+/** A stored row, shaped as `store.ts` writes it. */
+function item(id: string, status: string, changes: Record<string, unknown> = {}) {
+  return {
+    id,
+    url: `https://example.com/${id}.mp4`,
+    filename: `${id}.mp4`,
+    dir: "/tmp",
+    kind: "video",
+    category: "video",
+    status,
+    total: 100,
+    received: 100,
+    offset: 0,
+    speed: 0,
+    error: null,
+    phase: null,
+    engine: null,
+    playlist: null,
+    torrent: false,
+    torrentFile: null,
+    referer: null,
+    headers: [],
+    description: "",
+    priority: "normal",
+    limitKb: null,
+    createdAt: 0,
+    startedAt: null,
+    finishedAt: null,
+    ...changes,
+  };
+}
+
+function collectNodes(
+  node: AccessibilityNode | null | undefined,
+  match: (node: AccessibilityNode) => boolean,
+  out: AccessibilityNode[] = [],
+): AccessibilityNode[] {
+  if (!node) return out;
+  if (match(node)) out.push(node);
+  for (const child of node.children) collectNodes(child, match, out);
+  return out;
+}
+
+function groupHeaders(app: App): string[] {
+  return collectNodes(app.accessibility(), (node) => node.role === "header" && node.level === 2).map((node) => node.name);
+}
+
+function checkboxes(app: App): AccessibilityNode[] {
+  return collectNodes(app.accessibility(), (node) => node.role === "checkbox");
+}
+
+test("the all view groups rows in order and leaves out empty groups", async () => {
+  const app = await inApp(STUB, undefined, [
+    item("c", "canceled", { createdAt: 4 }),
+    item("d", "done", { createdAt: 3, finishedAt: 3 }),
+    item("f", "failed", { createdAt: 2, error: "文件不存在" }),
+    item("p", "paused", { createdAt: 1 }),
+  ]);
+  await app.waitUntil(() => groupHeaders(app).length === 4, { timeout: 5000 });
+  expect(groupHeaders(app)).toEqual(["已暂停 1", "失败 1", "已完成 1", "已取消 1"]);
+});
+
+test("a search narrows the rows but the summary counts the whole queue", async () => {
+  const app = await inApp(STUB, undefined, [item("p", "paused"), item("f", "failed")]);
+  await app.waitUntil(() => app.texts().includes("暂停 1"), { timeout: 5000 });
+  await app.type("id:search-input", "zzz");
+  await app.waitFor("text:没有匹配的下载", { timeout: 5000 });
+  expect(app.texts()).toContain("暂停 1");
+  expect(app.texts()).toContain("失败 1");
+});
+
+test("a finished row holds its place for a moment before joining 已完成", async () => {
+  const slow = async () => {
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    return OK_RESPONSE;
+  };
+  const app = await inApp({
+    "HEAD http://files.test/clip.mp4": slow,
+    "GET http://files.test/clip.mp4": async () => {
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      return { ...OK_RESPONSE, body: "x".repeat(2048) };
+    },
+  });
+  await addLink(app, "http://files.test/clip.mp4");
+  await app.waitUntil(() => app.count("text:已完成") >= 2, { timeout: 10000 });
+  expect(app.count("text:已完成 1")).toBe(0);
+  await app.waitUntil(() => app.count("text:已完成 1") === 1, { timeout: 5000 });
+});
+
+test("the arrow keys move the list cursor and Enter opens the details of the second row", async () => {
+  const app = await inApp(STUB, undefined, [item("a", "paused", { createdAt: 1 }), item("b", "paused", { createdAt: 2 })]);
+  await app.waitUntil(() => app.count("text:a.mp4") === 1, { timeout: 5000 });
+  await app.press("text:b.mp4");
+  await app.keyboard.press("down");
+  await app.keyboard.press("enter");
+  await app.waitFor("label:关闭详细信息", { timeout: 5000 });
+  const texts = app.texts();
+  expect(texts).toContain("https://example.com/a.mp4");
+  const labels = ["来源", "保存到", "引擎", "优先级", "添加"];
+  const positions = labels.map((label) => texts.indexOf(label));
+  for (let index = 0; index < positions.length; index++) {
+    expect(positions[index]).toBeGreaterThan(positions[index - 1] ?? -1);
+  }
+});
+
+test("Cmd+A checks every row and Escape clears the selection", async () => {
+  const app = await inApp(STUB, undefined, [item("a", "paused", { createdAt: 1 }), item("b", "paused", { createdAt: 2 })]);
+  await app.waitUntil(() => checkboxes(app).length === 2, { timeout: 5000 });
+  await app.press("text:b.mp4");
+  await app.keyboard.press("mod+a");
+  await app.waitUntil(() => checkboxes(app).every((node) => node.checked === "true"), { timeout: 5000 });
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => checkboxes(app).every((node) => node.checked === "false"), { timeout: 5000 });
+});
+
+test("the list keys stop working once the search field takes focus", async () => {
+  const app = await inApp(STUB, undefined, [item("a", "paused")]);
+  await app.waitUntil(() => app.count("text:a.mp4") === 1, { timeout: 5000 });
+  await app.press("text:a.mp4");
+  await app.type("id:search-input", "z");
+  await app.keyboard.press("enter");
+  await app.wait(300);
+  expect(app.count("label:关闭详细信息")).toBe(0);
+});
+
+test("the layout drops the sidebar, source, volume and eta at their breakpoints", async () => {
+  const app = await inApp(STUB, undefined, [item("a", "paused", { total: 1024000, received: 0 })]);
+  await app.waitUntil(() => app.count("text:a.mp4") === 1, { timeout: 5000 });
+  await app.press("text:a.mp4");
+  await app.keyboard.press("enter");
+  await app.waitFor("label:关闭详细信息", { timeout: 5000 });
+
+  // The table header repeats 已接收 and 剩余, so the details pane adds one to each.
+  expect(app.count("text:调度器")).toBe(1);
+  expect(app.count("text:example.com · 视频")).toBe(1);
+  expect(app.count("text:已接收")).toBe(2);
+  expect(app.count("text:剩余")).toBe(2);
+
+  await app.setViewport(1023, 900);
+  await app.waitUntil(() => app.count("text:调度器") === 0, { timeout: 5000 });
+  expect(app.count("text:已接收")).toBe(2);
+
+  await app.setViewport(768, 900);
+  await app.waitUntil(() => app.count("text:example.com · 视频") === 1, { timeout: 5000 });
+
+  await app.setViewport(767, 900);
+  await app.waitUntil(() => app.count("text:example.com · 视频") === 0, { timeout: 5000 });
+
+  await app.setViewport(700, 900);
+  await app.waitUntil(() => app.count("text:已接收") === 2, { timeout: 5000 });
+
+  await app.setViewport(699, 900);
+  await app.waitUntil(() => app.count("text:已接收") === 1, { timeout: 5000 });
+
+  await app.setViewport(1280, 900);
+  await app.waitUntil(() => app.count("text:剩余") === 2, { timeout: 5000 });
+  await app.setViewport(1279, 900);
+  await app.waitUntil(() => app.count("text:剩余") === 1, { timeout: 5000 });
+});
+
+test("a row that has not received anything yet shows the total it aims for", async () => {
+  const app = await inApp(STUB, undefined, [item("a", "paused", { total: 1024000, received: 0 })]);
+  await app.waitUntil(() => app.texts().includes("1000 KB"), { timeout: 5000 });
+  expect(app.texts().some((text) => text.startsWith("0 B /"))).toBe(false);
+});
+
+test("the more menu clears finished records", async () => {
+  const app = await inApp(STUB, undefined, [
+    item("d", "done", { createdAt: 1, finishedAt: 1 }),
+    item("p", "paused", { createdAt: 2 }),
+  ]);
+  await app.waitUntil(() => app.count("text:d.mp4") === 1, { timeout: 5000 });
+  await app.press("id:menu-more");
+  await app.waitFor("text:清除记录", { timeout: 5000 });
+  await app.press("text:清除记录");
+  await app.waitUntil(() => storedItems(app).length === 1, { timeout: 8000 });
+  expect(app.count("text:d.mp4")).toBe(0);
+  expect(app.count("text:p.mp4")).toBe(1);
+  await app.waitUntil(() => app.texts().includes("已清除 1 条记录"), { timeout: 5000 });
+});
+
+test("only the header shows a total speed", async () => {
+  const app = await inApp(STUB, undefined, [item("p", "paused")]);
+  await app.waitUntil(() => app.count("text:p.mp4") === 1, { timeout: 5000 });
+  expect(app.texts().filter((text) => text === "0 B/s")).toHaveLength(1);
+});
+
+test("a file dropped on a category view switches to all downloads and clears the search", async () => {
+  const disk = new Map([["/tmp/links.txt", 10]]);
+  const fs = fakeFs(disk);
+  fs["fs/promises"].readFile = () => "http://files.test/clip.mp4";
+  const app = await inApp(STUB, undefined, [], { "fs/promises": fs["fs/promises"] }, disk);
+  await app.waitFor("text:没有下载任务", { timeout: 5000 });
+  await app.press("id:nav-category-audio");
+  await app.waitFor("text:还没有音乐下载", { timeout: 5000 });
+  await app.type("id:search-input", "zzz");
+  await app.waitFor("text:没有匹配的下载", { timeout: 5000 });
+  await app.dropFiles("id:app-root", ["file:///tmp/links.txt"]);
+  await app.waitUntil(() => app.value("id:search-input") === "" && app.count("text:clip.mp4") > 0, {
+    timeout: 15000,
+  });
 });

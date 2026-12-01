@@ -39,6 +39,16 @@ export function formatPercent(received: number, total: number): string {
   return value >= 9.95 ? `${value.toFixed(0)}%` : `${value.toFixed(1)}%`;
 }
 
+/** The list's volume cell: "2.8 / 5.2 GB · 34%". Both units are shown when they differ. */
+export function formatVolume(received: number, total: number): string {
+  if (total <= 0) return "—";
+  if (received <= 0) return formatBytes(total);
+  const [value, unit] = formatBytes(received).split(" ");
+  const totalText = formatBytes(total);
+  const shown = totalText.endsWith(` ${unit}`) ? value : `${value} ${unit}`;
+  return `${shown} / ${totalText} · ${formatPercent(received, total)}`;
+}
+
 export function hostOf(url: string): string {
   try {
     return new URL(url).host;

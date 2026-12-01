@@ -1,4 +1,4 @@
-import { colorScheme, effect, keymap, mount, setColorScheme, signal, View } from "nsh";
+import { colorScheme, effect, keymap, mount, setColorScheme, signal, View, windowSize } from "nsh";
 import { Menu, currentWindow, isAvailable as desktopWindow, type MenuItem } from "nsh/desktop";
 import { TopBar } from "./components/TopBar";
 import { Sidebar, type NavKey } from "./components/Sidebar";
@@ -6,12 +6,13 @@ import { StatusBar } from "./components/StatusBar";
 import { DetailsPane } from "./components/DetailsPane";
 import { AddDialog } from "./components/AddDialog";
 import { SettingsDialog, type SettingsSection } from "./components/SettingsDialog";
-import { DownloadsPage } from "./pages/DownloadsPage";
+import { DownloadsPage, visibleIn } from "./pages/DownloadsPage";
 import {
   bootstrap,
   clearFinished,
   importClipboard,
   importFiles,
+  items,
   notify,
   pause,
   pauseAll,
@@ -20,6 +21,7 @@ import {
   selectedItem,
   selection,
   updateSettings,
+  type AddResult,
 } from "./store";
 import { CATEGORY_ORDER, type Category } from "./model";
 import { confirmRemove } from "./lib/removeTasks";
@@ -32,6 +34,22 @@ function App() {
   const settingsOpen = signal(false);
   const settingsSection = signal<SettingsSection>("general");
   const detailsOpen = signal(false);
+  const dragging = signal(false);
+
+  /** Runs an import, then shows the new rows: a hidden one switches to 全部下载. */
+  const importAndReveal = (run: () => Promise<AddResult>) => {
+    const before = new Set(items().map((item) => item.id));
+    void run().then((result) => {
+      notify(result.message, result.ok ? "success" : "error");
+      const fresh = items().filter((item) => !before.has(item.id));
+      if (fresh.some((item) => !visibleIn(item, nav(), search()))) {
+        nav.set("all");
+        search.set("");
+      }
+    });
+  };
+
+  const importClipboardAndReveal = () => importAndReveal(() => importClipboard());
 
   const win = desktopWindow ? currentWindow() : null;
   effect(() => {
@@ -70,13 +88,7 @@ function App() {
     if (!desktopWindow) return;
     const entries: MenuItem[] = [
       { label: "新建下载…", shortcut: "mod+n", onSelect: openAdd },
-      {
-        label: "从剪贴板导入",
-        shortcut: "mod+v",
-        onSelect: () => {
-          void importClipboard().then((result) => notify(result.message, result.ok ? "success" : "error"));
-        },
-      },
+      { label: "从剪贴板导入", shortcut: "mod+v", onSelect: importClipboardAndReveal },
       { type: "separator" },
       { label: "全部开始", onSelect: () => resumeAll() },
       { label: "全部暂停", onSelect: () => pauseAll() },
@@ -108,9 +120,7 @@ function App() {
 
   keymap.bind("mod+n", openAdd);
   keymap.bind("mod+,", () => openSettings("general"));
-  keymap.bind("mod+v", () => {
-    void importClipboard().then((result) => notify(result.message, result.ok ? "success" : "error"));
-  });
+  keymap.bind("mod+v", importClipboardAndReveal);
   keymap.bind("mod+1", () => nav.set("all"));
   keymap.bind("mod+2", () => nav.set("unfinished"));
   keymap.bind("mod+3", () => nav.set("finished"));
@@ -127,12 +137,19 @@ function App() {
   });
 
   const drop = (event: { uris: string[] }) => {
+    dragging.set(false);
     if (event.uris.length === 0) return;
-    void importFiles(event.uris).then((result) => notify(result.message, result.ok ? "success" : "error"));
+    importAndReveal(() => importFiles(event.uris));
   };
 
   return (
-    <View testID="app-root" class="flex-1 bg-background" onFileDrop={drop}>
+    <View
+      testID="app-root"
+      class="flex-1 bg-background"
+      onFileDrop={drop}
+      onFileDragEnter={() => dragging.set(true)}
+      onFileDragLeave={() => dragging.set(false)}
+    >
       <TopBar
         search={search()}
         onSearch={(value) => search.set(value)}
@@ -143,19 +160,23 @@ function App() {
       />
 
       <View class="flex-1 flex-row" style={{ minHeight: 0 }}>
-        <Sidebar
-          nav={nav()}
-          onNav={(next) => {
-            nav.set(next);
-            if (next === "all") search.set("");
-          }}
-          onSettings={() => openSettings("general")}
-          onSettingsSection={(section) => openSettings(section)}
-        />
+        <If when={!detailsOpen() || windowSize().width >= 1024}>
+          <Sidebar
+            nav={nav()}
+            onNav={(next) => {
+              nav.set(next);
+              if (next === "all") search.set("");
+            }}
+            onSettings={() => openSettings("general")}
+            onSettingsSection={(section) => openSettings(section)}
+          />
+        </If>
         <DownloadsPage
           nav={nav()}
           search={search()}
+          dragActive={dragging()}
           onOpenAdd={openAdd}
+          onPaste={importClipboardAndReveal}
           onToggleDetails={() => detailsOpen.update((open) => !open)}
           detailsOpen={detailsOpen()}
         />

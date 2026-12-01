@@ -1,40 +1,11 @@
 import { colorScheme, Text, View } from "nsh";
-import { formatSpeed } from "../lib/format";
-import {
-  activeCount,
-  engineHint,
-  engineInfo,
-  notice,
-  queuedCount,
-  ready,
-  schedulerState,
-  settings,
-  totalSpeed,
-  traffic,
-} from "../store";
+import { engineHint, engineInfo, notice, ready, schedulerState, settings } from "../store";
 import { speedModeLabel } from "../model";
 
 function toneClass(): string {
   const current = notice();
   if (!current) return "text-muted-foreground";
   return current.tone === "error" ? "text-destructive" : current.tone === "success" ? "text-success" : "text-foreground";
-}
-
-function TrafficGraph() {
-  const bars = () => traffic().slice(-32);
-  const peak = () => Math.max(1, ...bars());
-  return (
-    <View class="flex-row items-end gap-0.5" style={{ height: 16 }} accessibilityLabel="下载速度曲线">
-      <Each of={bars()} key="index">
-        {(sample) => (
-          <View
-            class="w-0.5 rounded-[1px] bg-primary/60"
-            style={{ height: Math.max(1, Math.round((sample() / peak()) * 16)) }}
-          />
-        )}
-      </Each>
-    </View>
-  );
 }
 
 export function StatusBar() {
@@ -76,13 +47,6 @@ export function StatusBar() {
 
       <Text class="text-[10px] text-muted-foreground">
         {engineInfo().aria2 ? `${settings().connections} 线程` : engineInfo().curl ? "单连接" : "内置引擎"}
-      </Text>
-      <TrafficGraph />
-      <Text class="text-[10px] font-medium text-foreground">
-        {totalSpeed() > 1 ? formatSpeed(totalSpeed()) : "0 B/s"}
-      </Text>
-      <Text class="text-[10px] text-muted-foreground">
-        活跃 {activeCount()} · 排队 {queuedCount()}
       </Text>
       <Text class="text-[10px] text-muted-foreground">
         {speedModeLabel(settings().speedMode)} · {colorScheme() === "dark" ? "深色" : "浅色"}
