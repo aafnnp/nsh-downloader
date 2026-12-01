@@ -17,7 +17,7 @@ permissions:
 env:
   # Pinned: a package carries the runtime of the CLI that built it, so the
   # installers are given the exact release the app is developed against.
-  NSH_VERSION: v0.5.1
+  NSH_VERSION: v0.7.2
 
 jobs:
   check:
