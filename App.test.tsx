@@ -151,6 +151,9 @@ test("a playlist that cannot be probed is refused instead of saved as its text",
   const state = JSON.parse(app.storage()[KEY] ?? "{}") as { items?: { status: string; error: string | null }[] };
   expect(state.items?.[0]?.status).toBe("failed");
   expect(state.items?.[0]?.error ?? "").toContain("播放列表链接需要直连探测");
+  // The dialog stays open showing the probe error; dismiss it to reach the row.
+  await app.press("id:dialog-cancel");
+  await app.waitUntil(() => !app.shows("id:dialog-links"), { timeout: 5000 });
   // 重试 keeps the playlist kind: it reads the playlist through the segment
   // engine instead of saving the text as the video file.
   await app.press("label:重试 stream.m3u8");
