@@ -103,6 +103,8 @@
 
 ## 快速开始
 
+项目锁定的 NSH 版本写在 [`.nsh-version`](./.nsh-version) 里（CI 用它构建；本机开发请用同版本）。
+
 ```sh
 # 1. 安装 NSH CLI（装一次就够，自带各平台运行时）
 curl -fsSL https://nsh.dev/install.sh | sh          # Windows: irm https://nsh.dev/install.ps1 | iex
@@ -256,6 +258,7 @@ NSH 目前的版本还没有 URL Scheme 回调，所以扩展走剪贴板交接�
 
 ```
 nsh.json            应用元数据、主题入口、.torrent 文件类型、单实例
+.nsh-version       项目锁定的 NSH CLI 版本（CI 构建时读取）
 theme.json          设计 token（FDM 风格的浅色 / 深色角色）
 App.tsx             外壳：标题栏、侧栏、页面、快捷键、菜单、拖放
 model.ts            Item / Settings / 分类 / 优先级 / 流量模式 / 调度窗口

@@ -14,22 +14,24 @@ concurrency:
 permissions:
   contents: read
 
-env:
-  # Pinned: a package carries the runtime of the CLI that built it, so the
-  # installers are given the exact release the app is developed against.
-  NSH_VERSION: v0.7.2
-
 jobs:
   check:
     name: Check and test
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+
+      # The project pins its own toolchain in .nsh-version; read it here so
+      # the one file is the only source of truth.
+      - name: Resolve NSH version
+        id: nsh
+        shell: bash
+        run: echo "version=$(cat .nsh-version)" >> "$GITHUB_OUTPUT"
 
       - name: Install NSH
-        run: |
-          curl -fsSL https://nsh.dev/install.sh | NSH_VERSION="$NSH_VERSION" sh
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+        uses: native-shell/setup-nsh@v1
+        with:
+          version: ${{ steps.nsh.outputs.version }}
 
       - name: Type check
         run: nsh check
@@ -63,7 +65,7 @@ jobs:
 
       - name: Upload test report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: junit
           path: junit.xml
@@ -118,21 +120,17 @@ jobs:
             nsh_arch: ""
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - name: Install NSH (macOS, Linux)
-        if: runner.os != 'Windows'
-        run: |
-          curl -fsSL https://nsh.dev/install.sh | NSH_VERSION="$NSH_VERSION" sh
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Resolve NSH version
+        id: nsh
+        shell: bash
+        run: echo "version=$(cat .nsh-version)" >> "$GITHUB_OUTPUT"
 
-      - name: Install NSH (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        # The workflow's NSH_VERSION env reaches the installer through $env.
-        run: |
-          irm https://nsh.dev/install.ps1 | iex
-          "$env:LOCALAPPDATA\nsh\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Install NSH
+        uses: native-shell/setup-nsh@v1
+        with:
+          version: ${{ steps.nsh.outputs.version }}
 
       # The Ubuntu job's nsh test never runs a Windows-only branch. Running the
       # same suite here keeps those units honest on the platform they ship to.
@@ -401,7 +399,7 @@ jobs:
           rm -rf Downloader
 
       - name: Upload package
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: downloader-${{ matrix.name }}
           path: dist/*
@@ -414,12 +412,17 @@ jobs:
     needs: check
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+
+      - name: Resolve NSH version
+        id: nsh
+        shell: bash
+        run: echo "version=$(cat .nsh-version)" >> "$GITHUB_OUTPUT"
 
       - name: Install NSH
-        run: |
-          curl -fsSL https://nsh.dev/install.sh | NSH_VERSION="$NSH_VERSION" sh
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+        uses: native-shell/setup-nsh@v1
+        with:
+          version: ${{ steps.nsh.outputs.version }}
 
       - name: Install aria2
         run: brew install aria2
@@ -438,16 +441,21 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - name: Install NSH
-        run: |
-          curl -fsSL https://nsh.dev/install.sh | NSH_VERSION="$NSH_VERSION" sh
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Resolve NSH version
+        id: nsh
+        shell: bash
+        run: echo "version=$(cat .nsh-version)" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/download-artifact@v4
+      - name: Install NSH
+        uses: native-shell/setup-nsh@v1
+        with:
+          version: ${{ steps.nsh.outputs.version }}
+
+      - uses: actions/download-artifact@v8
         with:
           pattern: downloader-*
           path: dist
