@@ -264,7 +264,7 @@ export function DownloadsPage(props: DownloadsPageProps) {
 
   const rows = computed<Row[]>(() => {
     const list = filtered();
-    if (props.nav !== "all") return list.map((item) => ({ kind: "item", item }));
+    if (props.nav !== "all") return list.map((item): ItemRow => ({ kind: "item", item }));
     const result: Row[] = [];
     for (const group of arrangeRows(list, justFinished())) {
       const pending = group.items.reduce(

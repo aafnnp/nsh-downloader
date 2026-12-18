@@ -458,7 +458,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                   <Field title="添加后自动开始" detail="关闭时新任务先进入暂停状态">
                     <Toggle checked={settings().autoStart} onChange={(checked) => updateSettings({ autoStart: checked })} />
                   </Field>
-                  <Field title="监听剪贴板" detail="复制链接后自动加入队列（每 2 秒检查一次）">
+                  <Field title="监听剪贴板" detail="复制链接后确认再加入队列（每 2 秒检查一次）">
                     <Toggle
                       checked={settings().watchClipboard}
                       onChange={(checked) => updateSettings({ watchClipboard: checked })}
@@ -740,7 +740,9 @@ export function SettingsDialog(props: SettingsDialogProps) {
                     <View class="flex-row items-center gap-2 pt-1">
                       <Button
                         onPress={() =>
-                          void importClipboard().then((result) => notify(result.message, result.ok ? "success" : "error"))
+                          void importClipboard().then((result) => {
+                            if (!result.cancelled) notify(result.message, result.ok ? "success" : "error");
+                          })
                         }
                         class="rounded-(--radius) bg-primary px-3 py-1.5 active:opacity-80"
                       >

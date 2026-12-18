@@ -1,4 +1,5 @@
 import { Clipboard, computed, platform, setColorScheme, signal, Storage } from "nsh";
+import { AlertDialog } from "nsh/base";
 import { Application, isAvailable as desktopWindow } from "nsh/desktop";
 import { readFile, stat } from "fs/promises";
 import { join } from "path";
@@ -82,6 +83,7 @@ export interface AddResult {
   ok: boolean;
   message: string;
   count?: number;
+  cancelled?: boolean;
 }
 
 export const items = signal<Item[]>([]);
@@ -106,6 +108,7 @@ let trafficTimer: number | undefined;
 let schedulerTimer: number | undefined;
 let schedulerArmed = false;
 let lastClipboard = "";
+let clipboardImportPending = false;
 let openFilesBound = false;
 
 export const activeCount = computed(() => items().filter((item) => item.status === "running").length);
@@ -897,13 +900,42 @@ export async function importClipboard(): Promise<AddResult> {
   } catch (error) {
     return { ok: false, message: messageOf(error) };
   }
+  lastClipboard = text;
+  return importClipboardText(text);
+}
+
+async function importClipboardText(text: string): Promise<AddResult> {
   const resources = parseSharedPayload(text);
   if (resources.length === 0) return { ok: false, message: "剪贴板里没有链接" };
-  const result = await addAll(
-    resources.map((resource) => ({ url: resource.url, options: { referer: resource.referer ?? null } })),
-  );
-  if (!result.ok) return { ok: false, message: "剪贴板里的链接都已在列表中" };
-  return { ok: true, message: `从剪贴板加入 ${result.count} 个下载`, count: result.count };
+  const known = new Set(items().filter((item) => item.status !== "canceled").map((item) => item.url));
+  const fresh = resources.filter((resource) => {
+    if (known.has(resource.url)) return false;
+    known.add(resource.url);
+    return true;
+  });
+  if (fresh.length === 0) return { ok: false, message: "剪贴板里的链接都已在列表中" };
+  if (clipboardImportPending) return { ok: false, message: "已有剪贴板导入正在确认", cancelled: true };
+
+  clipboardImportPending = true;
+  try {
+    const { action } = await AlertDialog.show({
+      title: fresh.length === 1 ? "下载剪贴板中的链接？" : `下载剪贴板中的 ${fresh.length} 个链接？`,
+      description: "确认后会将链接加入下载队列。",
+      actions: [
+        { id: "cancel", label: "取消", role: "cancel" },
+        { id: "download", label: "下载" },
+      ],
+    });
+    if (action !== "download") return { ok: false, message: "已取消剪贴板导入", cancelled: true };
+
+    const result = await addAll(
+      fresh.map((resource) => ({ url: resource.url, options: { referer: resource.referer ?? null } })),
+    );
+    if (!result.ok) return { ok: false, message: "剪贴板里的链接都已在列表中" };
+    return { ok: true, message: `从剪贴板加入 ${result.count} 个下载`, count: result.count };
+  } finally {
+    clipboardImportPending = false;
+  }
 }
 
 export async function addFromText(text: string, options: AddOptions = {}): Promise<AddResult> {
@@ -973,6 +1005,7 @@ function startClipboardWatch(): void {
   // A phone shows its paste notice on every read, so only a desktop watches.
   if (!settings().watchClipboard || !platform.desktop) return;
   watchTimer = setInterval(async () => {
+    if (clipboardImportPending) return;
     let text = "";
     try {
       text = await Clipboard.readText();
@@ -981,14 +1014,12 @@ function startClipboardWatch(): void {
     }
     if (!text || text === lastClipboard) return;
     lastClipboard = text;
-    const resources = parseSharedPayload(text);
-    if (resources.length === 0) return;
-    const fresh = resources.filter(
-      (resource) => !items().some((item) => item.url === resource.url && item.status !== "canceled"),
-    );
-    if (fresh.length === 0) return;
-    for (const resource of fresh) await addUrl(resource.url, { referer: resource.referer ?? null });
-    notify(`剪贴板：加入 ${fresh.length} 个下载`, "success");
+    try {
+      const result = await importClipboardText(text);
+      if (result.ok) notify(result.message, "success");
+    } catch (error) {
+      notify(`剪贴板导入失败：${messageOf(error)}`, "error");
+    }
   }, 2000) as unknown as number;
 }
 

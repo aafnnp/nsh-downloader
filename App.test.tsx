@@ -6,8 +6,8 @@ const KEY = "downloader.state.v1";
 // The app joins dir and name with the platform's separator; Windows uses `\`.
 const CLIP = join("/tmp/downloader-nsh-test", "clip.mp4");
 
-function seeded(items: unknown[] = [], dir = "/tmp/downloader-nsh-test") {
-  return { [KEY]: JSON.stringify({ settings: { dir, autoStart: true }, items }) };
+function seeded(items: unknown[] = [], dir = "/tmp/downloader-nsh-test", settings: Record<string, unknown> = {}) {
+  return { [KEY]: JSON.stringify({ settings: { dir, autoStart: true, ...settings }, items }) };
 }
 
 const OK_RESPONSE = {
@@ -56,13 +56,14 @@ function inApp(
   items: unknown[] = [],
   extraModules: NonNullable<OpenOptions["modules"]> = {},
   disk: Map<string, number> = new Map<string, number>(),
+  settings: Record<string, unknown> = {},
 ) {
   const files = disk;
   return open("./App.tsx", {
     platform: "macos",
     width: 1400,
     height: 900,
-    storage: seeded(items),
+    storage: seeded(items, "/tmp/downloader-nsh-test", settings),
     network,
     clipboard: clipboard ?? null,
     modules: { ...fakeFs(files), ...extraModules },
@@ -179,6 +180,19 @@ function alertAnswer(action: string | null) {
   };
 }
 
+function clipboardAnswer(action: string | null, onPrompt?: () => void) {
+  return {
+    "nsh/base": {
+      "AlertDialog.show": async (options: { title: string; actions: { id: string; label: string }[] }) => {
+        expect(options.title).toContain("剪贴板");
+        expect(options.actions.map((entry) => entry.id)).toEqual(["cancel", "download"]);
+        onPrompt?.();
+        return { action };
+      },
+    },
+  };
+}
+
 async function pressRemove(answer: string | null, disk: Map<string, number>) {
   const app = await inApp(STUB, undefined, [], alertAnswer(answer), disk);
   await addLink(app, "http://files.test/clip.mp4");
@@ -214,6 +228,38 @@ test("text without a link is refused with a notice", async () => {
   const app = await inApp(STUB, "not a link at all");
   await app.press("id:tool-clipboard");
   await app.waitUntil(() => app.texts().some((text) => text.includes("剪贴板里没有链接")), { timeout: 8000 });
+});
+
+test("clipboard import asks before adding the link", async () => {
+  const app = await inApp(
+    STUB,
+    "http://files.test/clip.mp4",
+    [],
+    clipboardAnswer(null),
+    new Map(),
+    { autoStart: false, watchClipboard: false },
+  );
+  await app.press("id:tool-clipboard");
+  await app.wait(500);
+  const state = JSON.parse(app.storage()[KEY] ?? "{}") as { items?: unknown[] };
+  expect(state.items ?? []).toEqual([]);
+});
+
+test("clipboard monitoring asks before adding a copied link", async () => {
+  let prompted = 0;
+  const app = await inApp(
+    STUB,
+    "http://files.test/clip.mp4",
+    [],
+    clipboardAnswer(null, () => {
+      prompted += 1;
+    }),
+    new Map(),
+    { autoStart: false, watchClipboard: true },
+  );
+  await app.waitUntil(() => prompted > 0, { timeout: 5000 });
+  const state = JSON.parse(app.storage()[KEY] ?? "{}") as { items?: unknown[] };
+  expect(state.items ?? []).toEqual([]);
 });
 
 test("the advanced dialog takes several links and shows the target folder", async () => {
@@ -267,6 +313,7 @@ test("one clipboard payload with the same magnet twice adds it once", async () =
     network: {},
     modules: {
       ...fakeFs(new Map()),
+      ...clipboardAnswer("download"),
       // The engines are found, so the magnet is accepted rather than refused.
       process: { run: () => ({ code: 0, stdout: "aria2 version 1.37.0", stderr: "" }) },
     },

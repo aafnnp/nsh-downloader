@@ -55,7 +55,7 @@
 **与浏览器配合**
 - 自带 MV3 扩展（`extension/`）：用 `webRequest` 嗅探页面里的视频 / 音频 / 播放列表 / 文件地址，一键复制。
 - 扩展包随安装包一起发布：设置 → 浏览器集成里点「下载扩展包」即可保存到下载目录（打包版离线可用），也可以复制固定的发布下载地址。
-- 应用监听剪贴板（可关）：复制后约 2 秒自动进队列，也支持手动「从剪贴板导入」和 `⌘V`。
+- 应用监听剪贴板（可关）：复制后约 2 秒弹窗确认，再加入队列；也支持手动「从剪贴板导入」和 `⌘V`。
 
 **网盘直链**
 - 识别常见网盘 / CDN 主机，自动补上服务端要求的 `Referer`（阿里云盘、123 云盘、夸克、百度、蓝奏、115、移动云盘、OneDrive、Dropbox、Google Drive 等）。
@@ -242,7 +242,7 @@ tools/build-extension.sh --reset        # 还原 lib/extension-asset.ts 的 stub
 2. `chrome://extensions` → 打开开发者模式 → 「加载已解压的扩展程序」→ 选这个文件夹。
 3. 在网页上正常播放视频，扩展会记录 m3u8 / mp4 / mp3 / 压缩包等响应。
 4. 点扩展图标 → 勾选要下载的地址 → 「复制选中」。
-5. Downloader 开着的话，约 2 秒后自动进队列；也可以在设置 → 浏览器集成里点「从剪贴板导入」。
+5. Downloader 开着的话，约 2 秒后会弹窗确认是否加入队列；也可以在设置 → 浏览器集成里点「从剪贴板导入」。
 
 `tools/build-extension.sh` 用 `extension/` 生成 `vendor/extension/Downloader-extension.zip`（manifest 版本跟随 `nsh.json`，固定时间戳，内容可复现），并让 `lib/extension-asset.ts` 指向它；`tools/package.sh` 在打包时自动做这一步，应用内的「下载扩展包」就是这份文件，同一份 zip 也会放进 `--out` 目录随发布上传。下载地址固定为 `https://github.com/aafnnp/nsh-downloader/releases/latest/download/Downloader-extension.zip`。
 

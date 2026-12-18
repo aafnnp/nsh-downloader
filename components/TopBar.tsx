@@ -148,7 +148,9 @@ export function TopBar(props: TopBarProps) {
           hint="从剪贴板导入链接"
           compact
           onPress={() => {
-            void importClipboard().then((result) => notify(result.message, result.ok ? "success" : "error"));
+            void importClipboard().then((result) => {
+              if (!result.cancelled) notify(result.message, result.ok ? "success" : "error");
+            });
           }}
         />
 

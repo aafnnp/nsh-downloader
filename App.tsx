@@ -40,7 +40,7 @@ function App() {
   const importAndReveal = (run: () => Promise<AddResult>) => {
     const before = new Set(items().map((item) => item.id));
     void run().then((result) => {
-      notify(result.message, result.ok ? "success" : "error");
+      if (!result.cancelled) notify(result.message, result.ok ? "success" : "error");
       const fresh = items().filter((item) => !before.has(item.id));
       if (fresh.some((item) => !visibleIn(item, nav(), search()))) {
         nav.set("all");

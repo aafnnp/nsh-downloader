@@ -103,7 +103,7 @@ export interface Settings {
   proxy: string;
   /** `auto` picks aria2c, then curl, then the built-in fetch engine. */
   engine: "auto" | EngineId;
-  /** Watch the clipboard while the window is focused, and take links from it. */
+  /** Watch the clipboard while the window is focused, and ask before adding links from it. */
   watchClipboard: boolean;
   /** Start a new download as soon as it is added. */
   autoStart: boolean;
