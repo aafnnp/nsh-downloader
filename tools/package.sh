@@ -91,7 +91,20 @@ done
 [ -n "$out_dir" ] || out_dir=.nsh/out
 
 bash tools/build-extension.sh
-nsh package App.tsx --target "$target" "$@"
+package_sign=()
+if [ "$target" = macos ] && [ "${SKIP_SIGN:-0}" = 1 ]; then
+  has_sign=0
+  for arg in "$@"; do
+    case "$arg" in
+      --sign | --sign=*) has_sign=1 ;;
+    esac
+  done
+  if [ "$has_sign" = 0 ]; then
+    # NSH 0.10 needs an explicit ad-hoc signature to produce the updater archive.
+    package_sign=(--sign -)
+  fi
+fi
+nsh package App.tsx --target "$target" "$@" "${package_sign[@]}"
 mkdir -p "$out_dir"
 cp vendor/extension/Downloader-extension.zip "$out_dir/"
 
